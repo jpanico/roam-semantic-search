@@ -1,112 +1,75 @@
-"""Which graphs Roam Desktop's window-restore list names.
+"""Which graphs Roam Desktop has open, as Roam Desktop itself reports them.
 
-Roam Desktop records its windows in an EDN file of its own, so that a relaunch can
-restore them:
+Roam Desktop's Local API answers ``GET /api/graphs/open`` with the graphs it has open:
 
-.. code-block:: clojure
+.. code-block:: json
 
-    {:roam/windows [{:window/bounds {:x 135, :y 30, :width 1158, :height 1158},
-                     :window/url "https://roamresearch.com/?server-port=3333#/app/hippo"}],
-     :roam/local-api-enabled? true}
+    {"success": true,
+     "result": [{"name": "SCFH", "type": "hosted"}, {"name": "hippo", "type": "hosted"}]}
 
-Each window names its graph in the ``#/app/<graph>`` fragment of its URL.  Reading that
-file is the only way to learn anything about Roam's windows **without touching the
-graphs**: the Local API is addressed per graph (``/api/<name>``), it offers no
-graph-agnostic status route, and a request naming a graph Roam cannot serve is itself
-what makes Roam Desktop open a window for it — which, for an encrypted graph, is an
-unlock prompt awaiting a human.  A caller that must not provoke that prompt therefore
-has to ask the filesystem, not the API.
+The route names no graph and takes no bearer token, so asking it can never make Roam open a
+window.  A request *addressed* to a graph (``/api/<name>``) is different: for a graph Roam
+does not have open, the request itself makes Roam open a window for it, which for an
+encrypted graph is an unlock prompt awaiting a human.  A caller that must not provoke that
+asks this route first.  (roam-mcp's ``connect`` asks it too.)
 
-**What a listing does and does not prove.**  This is a *restore* list, not a live
-register of what is loaded: Roam writes it when the window set changes and then carries
-it across a relaunch, so a graph can remain listed long after it was last usable.  Worse,
-the list records only that a window exists — never whether an encrypted graph behind one
-is **unlocked**, which is the fact that decides whether the Local API can serve it, and a
-relaunch re-locks such a graph while faithfully restoring its window.  So a listing is a
-*necessary* condition for reachability and nowhere near a sufficient one: an unlisted
-graph is certainly unreachable, while a listed one may be closed, locked, or fine.  No
-caller may read :data:`WindowState.OPEN` as a promise that a request will be served
-without a prompt — nothing observable off the filesystem carries that promise.
+The answer is Roam's live state.  An earlier version of this module read Roam's
+window-restore list (``user-config.edn``) instead, on the belief that the Local API had no
+graph-agnostic route.  Roam writes that file on its own schedule: on 2026-11-28 it still
+listed only the window Roam had been launched with three days earlier, so a graph opened
+since was reported closed and its refresh skipped, while this route listed it at once.
 
-The state is a snapshot of a file Roam owns and writes on its own schedule, so a reading
-is evidence rather than proof; :class:`WindowState` keeps :data:`WindowState.UNKNOWN`
-distinct from :data:`WindowState.CLOSED` so a caller can tell absence of evidence from
-evidence of absence.
+**What "open" does and does not prove.**  The reply names each graph and its type, nothing
+more.  It does not say whether an encrypted graph behind a window is unlocked, and whether a
+graph listed while it awaits its password is served without a prompt is unverified.  So
+:data:`WindowState.OPEN` clears a caller to try; it does not promise the request is served.
+
+**Only hosted graphs count.**  This project reaches a graph through ``/api/<name>``, which
+addresses the hosted graph of that name (an offline one takes ``?type=offline``), so an open
+offline graph must not vouch for a hosted graph that shares its name.
+
+:data:`WindowState.UNKNOWN` stays distinct from :data:`WindowState.CLOSED`: no answer — Roam
+Desktop not running, its Local API off, or a reply this module does not recognize — says
+nothing about the graph, and a caller gating a side effect on the answer will usually want
+to treat the two differently.
 
 Public symbols:
 
-- :data:`WINDOW_STATE_PATH` — where Roam records its open windows on this platform.
-- :data:`GRAPH_URL_PATTERN` / :data:`GRAPH_URL_RE` — the ``#/app/<graph>`` fragment.
-- :data:`WINDOWS_VECTOR_PATTERN` / :data:`WINDOWS_VECTOR_RE` — the ``:roam/windows`` vector.
-- :class:`WindowState` — whether a graph is listed, is absent, or cannot be told.
-- :func:`open_graph_names` — the listed graphs, or ``None`` when unreadable.
-- :func:`window_state_for` — one graph's window state.
+- :data:`OPEN_GRAPHS_TIMEOUT_SECONDS` — how long to wait for Roam Desktop's answer.
+- :class:`WindowState` — whether a graph is open, is not, or cannot be told.
+- :class:`OpenGraph` — one graph Roam Desktop reports open: its name and type.
+- :func:`open_graphs` — the graphs Roam Desktop reports open, or ``None`` without an answer.
+- :func:`open_graph_names` — the open hosted graphs' names, or ``None`` without an answer.
+- :func:`window_state_for` — one hosted graph's state.
 """
 
 import enum
 import logging
-import sys
-from pathlib import Path
 from typing import Final
-from urllib.parse import unquote
 
-import regex
-from pydantic import validate_call
+import requests
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, validate_call
+
+from roam_semantic_search.graph_registry import GraphType, local_api_port
 
 logger = logging.getLogger(__name__)
 
-_WINDOW_STATE_FILE_NAME: Final[str] = "user-config.edn"
-_APP_SUPPORT_DIR_NAME: Final[str] = "Roam Research"
+OPEN_GRAPHS_TIMEOUT_SECONDS: Final[float] = 5.0
+"""How long to wait for Roam Desktop's list of open graphs; it answers from memory, at once."""
 
-
-def _window_state_path() -> Path:
-    """The window-state file's location for the running platform.
-
-    Roam Desktop is an Electron application, so the file sits in the per-user application
-    data directory Electron assigns the app.  Only the macOS location is verified against a
-    live install; the others follow Electron's documented convention.
-    """
-    home: Final[Path] = Path.home()
-    if sys.platform == "darwin":
-        return home / "Library" / "Application Support" / _APP_SUPPORT_DIR_NAME / _WINDOW_STATE_FILE_NAME
-    if sys.platform == "win32":
-        return home / "AppData" / "Roaming" / _APP_SUPPORT_DIR_NAME / _WINDOW_STATE_FILE_NAME
-    return home / ".config" / _APP_SUPPORT_DIR_NAME / _WINDOW_STATE_FILE_NAME
-
-
-WINDOW_STATE_PATH: Final[Path] = _window_state_path()
-"""Where Roam Desktop records the windows it has open."""
-
-WINDOWS_VECTOR_PATTERN: Final[str] = r":roam/windows\s*(?P<windows>\[(?:[^\[\]]++|(?P>windows))*+\])"
-"""The ``:roam/windows`` vector, matched with balanced brackets so nesting cannot truncate it.
-
-Narrowing to this vector before reading URLs keeps an unrelated Roam URL elsewhere in the
-file — a key Roam may add at any time — from being mistaken for an open window.
-"""
-
-WINDOWS_VECTOR_RE: Final[regex.Pattern[str]] = regex.compile(WINDOWS_VECTOR_PATTERN)
-
-GRAPH_URL_PATTERN: Final[str] = r"#/app/(?P<graph>[^\"/?#\s]+)"
-"""A window URL's graph fragment.
-
-The graph is the one segment following ``#/app/``; a window opened on a specific page
-carries further segments (``#/app/<graph>/page/<uid>``), which are no part of the name.
-"""
-
-GRAPH_URL_RE: Final[regex.Pattern[str]] = regex.compile(GRAPH_URL_PATTERN)
+_OPEN_GRAPHS_PATH: Final[str] = "/api/graphs/open"
 
 
 class WindowState(enum.StrEnum):
-    """Whether Roam Desktop's window-restore list names a graph.
+    """Whether Roam Desktop reports a graph open.
 
-    ``OPEN`` means only that: the graph is listed.  It does not mean the graph is loaded,
-    or — for an encrypted graph — unlocked, and so it never promises that a Local API
-    request will be served without raising an unlock prompt.  ``CLOSED``, by contrast, is
-    conclusive in its own direction: an unlisted graph cannot be served.
+    ``OPEN`` means only that Roam lists the graph.  It does not establish that an encrypted
+    graph is unlocked, so it never promises that a Local API request will be served without
+    raising an unlock prompt.  ``CLOSED`` is conclusive in its own direction: Roam answered,
+    and the graph is not among those it has open.
 
-    ``UNKNOWN`` is deliberately distinct from ``CLOSED``: a missing or unparseable
-    window-state file says nothing about the graph, and a caller gating a side effect on
-    this answer will usually want to treat the two differently.
+    ``UNKNOWN`` is deliberately distinct from ``CLOSED``: Roam gave no answer, which says
+    nothing about the graph.
     """
 
     OPEN = "open"
@@ -114,43 +77,88 @@ class WindowState(enum.StrEnum):
     UNKNOWN = "unknown"
 
 
+class OpenGraph(BaseModel):
+    """One graph Roam Desktop reports open.
+
+    Attributes:
+        name: The graph's name, as Roam spells it.
+        type: Its kind as Roam reports it — ``hosted`` or ``offline``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(min_length=1)
+    type: str
+
+
+class _OpenGraphsReply(BaseModel):
+    """Roam Desktop's answer to ``GET /api/graphs/open``."""
+
+    success: bool
+    result: tuple[OpenGraph, ...] = ()
+
+
 @validate_call
-def open_graph_names() -> tuple[str, ...] | None:
-    """The graphs named in Roam Desktop's window-restore list.
+def open_graphs() -> tuple[OpenGraph, ...] | None:
+    """The graphs Roam Desktop reports open, asked of its Local API.
 
     Returns:
-        One entry per listed window, in the order the file lists them, percent-decoded
-        and with duplicates preserved (a graph may be listed for more than one window);
-        an empty tuple when Roam lists no window, and ``None`` when the state cannot be
-        read at all — an absent, unreadable, or unrecognizable file.
+        The graphs in the order Roam lists them — an empty tuple when it has none open — or
+        ``None`` when there is no answer: no Local API port configured, Roam Desktop not
+        answering within :data:`OPEN_GRAPHS_TIMEOUT_SECONDS`, an error status, or a reply
+        that is not a successful list of graphs.
     """
-    if not WINDOW_STATE_PATH.is_file():
-        logger.debug("no Roam window state at %s", WINDOW_STATE_PATH)
+    try:
+        port: Final[int] = local_api_port()
+    except RuntimeError as error:
+        logger.debug("cannot ask Roam Desktop for its open graphs: %s", error)
+        return None
+    url: Final[str] = f"http://127.0.0.1:{port}{_OPEN_GRAPHS_PATH}"
+    try:
+        response: Final[requests.Response] = requests.get(url, timeout=OPEN_GRAPHS_TIMEOUT_SECONDS)
+    except requests.exceptions.RequestException as error:
+        logger.debug("Roam Desktop did not answer %s: %s", url, error)
+        return None
+    if response.status_code != 200:
+        logger.debug("Roam Desktop answered %s with status %d", url, response.status_code)
         return None
     try:
-        text: Final[str] = WINDOW_STATE_PATH.read_text(encoding="utf-8")
-    except OSError, UnicodeDecodeError:
-        logger.debug("Roam window state at %s is unreadable", WINDOW_STATE_PATH)
+        reply: Final[_OpenGraphsReply] = _OpenGraphsReply.model_validate_json(response.text)
+    except ValidationError as error:
+        logger.debug("Roam Desktop's answer to %s is not a list of graphs: %s", url, error)
         return None
-    vector: Final[regex.Match[str] | None] = WINDOWS_VECTOR_RE.search(text)
-    if vector is None:
-        logger.debug("Roam window state at %s records no :roam/windows vector", WINDOW_STATE_PATH)
+    if not reply.success:
+        logger.debug("Roam Desktop reported failure for %s", url)
         return None
-    return tuple(unquote(match.group("graph")) for match in GRAPH_URL_RE.finditer(vector.group("windows")))
+    return reply.result
+
+
+@validate_call
+def open_graph_names() -> tuple[str, ...] | None:
+    """The names of the hosted graphs Roam Desktop reports open.
+
+    Returns:
+        The names in the order Roam lists them, an empty tuple when it has none open, and
+        ``None`` when there is no answer (:func:`open_graphs`).
+    """
+    graphs: Final[tuple[OpenGraph, ...] | None] = open_graphs()
+    if graphs is None:
+        return None
+    return tuple(graph.name for graph in graphs if graph.type == GraphType.HOSTED)
 
 
 @validate_call
 def window_state_for(graph_name: str) -> WindowState:
-    """Whether Roam Desktop's window-restore list names *graph_name*.
+    """Whether Roam Desktop reports the hosted graph *graph_name* open.
 
     Args:
         graph_name: A graph's canonical Roam name, matched case-insensitively — the same
             spelling that addresses it in a Local API path.
 
     Returns:
-        ``OPEN`` when a listed window names the graph — which does not establish that
-        the graph can be served — ``CLOSED`` when the list is legible and names no such
-        window, and ``UNKNOWN`` when it cannot be read.
+        ``OPEN`` when Roam lists the hosted graph open — which does not establish that it
+        can be served without a prompt — ``CLOSED`` when Roam answers without it, and
+        ``UNKNOWN`` when Roam gives no answer.
     """
     names: Final[tuple[str, ...] | None] = open_graph_names()
     if names is None:

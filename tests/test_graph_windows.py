@@ -1,81 +1,129 @@
-from pathlib import Path
+"""Tests for roam_semantic_search.graph_windows."""
+
+import json
+from collections.abc import Callable
+from typing import Final
 
 import pytest
+import requests
 
 from roam_semantic_search import graph_windows
-from roam_semantic_search.graph_windows import WindowState, open_graph_names, window_state_for
-
-_ONE_WINDOW: str = (
-    "{:roam/windows [{:window/bounds {:x 135, :y 30, :width 1158, :height 1158},"
-    ' :window/url "https://roamresearch.com/?server-port=3333#/app/hippo"}],'
-    " :roam/local-api-enabled? true}"
+from roam_semantic_search.graph_windows import (
+    OPEN_GRAPHS_TIMEOUT_SECONDS,
+    OpenGraph,
+    WindowState,
+    open_graph_names,
+    open_graphs,
+    window_state_for,
 )
 
-_TWO_WINDOWS: str = (
-    "{:roam/windows [{:window/bounds {:x 0, :y 0, :width 100, :height 100},"
-    ' :window/url "https://roamresearch.com/?server-port=3333#/app/hippo"}'
-    " {:window/bounds {:x 1, :y 1, :width 100, :height 100},"
-    ' :window/url "https://roamresearch.com/?server-port=3333#/app/SCFH/page/abc123"}],'
-    " :roam/local-api-enabled? true}"
+_PORT: Final[int] = 3333
+
+_BOTH_OPEN: Final[str] = json.dumps(
+    {"success": True, "result": [{"name": "SCFH", "type": "hosted"}, {"name": "hippo", "type": "hosted"}]}
 )
 
 
-@pytest.fixture
-def state_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    path: Path = tmp_path / "user-config.edn"
-    monkeypatch.setattr(graph_windows, "WINDOW_STATE_PATH", path)
-    return path
+class FakeResponse:
+    """The two members of a requests.Response the module reads."""
+
+    def __init__(self, text: str, status_code: int = 200) -> None:
+        self.text = text
+        self.status_code = status_code
+
+
+def answer_with(
+    monkeypatch: pytest.MonkeyPatch, reply: FakeResponse | Exception, port: int | Exception = _PORT
+) -> list[tuple[str, dict[str, object]]]:
+    """Make Roam Desktop answer every request with *reply*; return the requests made."""
+    calls: Final[list[tuple[str, dict[str, object]]]] = []
+
+    def get(url: str, **kwargs: object) -> FakeResponse:
+        calls.append((url, kwargs))
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def local_api_port() -> int:
+        if isinstance(port, Exception):
+            raise port
+        return port
+
+    monkeypatch.setattr(graph_windows.requests, "get", get)
+    monkeypatch.setattr(graph_windows, "local_api_port", local_api_port)
+    return calls
+
+
+class TestOpenGraphs:
+    def test_asks_the_graph_agnostic_route_without_a_token(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: Final[list[tuple[str, dict[str, object]]]] = answer_with(monkeypatch, FakeResponse(_BOTH_OPEN))
+        open_graphs()
+        assert calls == [(f"http://127.0.0.1:{_PORT}/api/graphs/open", {"timeout": OPEN_GRAPHS_TIMEOUT_SECONDS})]
+
+    def test_reads_every_open_graph_in_reply_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse(_BOTH_OPEN))
+        assert open_graphs() == (OpenGraph(name="SCFH", type="hosted"), OpenGraph(name="hippo", type="hosted"))
+
+    def test_none_open_is_an_empty_tuple(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse('{"success": true, "result": []}'))
+        assert open_graphs() == ()
+
+    @pytest.mark.parametrize(
+        "make_reply",
+        [
+            lambda: requests.exceptions.ConnectionError("Connection refused"),
+            lambda: requests.exceptions.ReadTimeout("Read timed out"),
+            lambda: FakeResponse("Not Found", status_code=404),
+            lambda: FakeResponse('{"success": false, "error": "nope"}'),
+            lambda: FakeResponse("not json"),
+            lambda: FakeResponse('{"success": true, "result": [{"name": "hippo"}]}'),
+        ],
+        ids=["roam-not-running", "no-answer-in-time", "error-status", "reported-failure", "not-json", "no-type"],
+    )
+    def test_no_usable_answer_is_none(
+        self, monkeypatch: pytest.MonkeyPatch, make_reply: Callable[[], FakeResponse | Exception]
+    ) -> None:
+        answer_with(monkeypatch, make_reply())
+        assert open_graphs() is None
+
+    def test_no_configured_port_is_none_and_asks_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: Final[list[tuple[str, dict[str, object]]]] = answer_with(
+            monkeypatch, FakeResponse(_BOTH_OPEN), port=RuntimeError("no usable port")
+        )
+        assert open_graphs() is None
+        assert calls == []
 
 
 class TestOpenGraphNames:
-    def test_reads_the_single_open_window(self, state_file: Path) -> None:
-        state_file.write_text(_ONE_WINDOW, encoding="utf-8")
-        assert open_graph_names() == ("hippo",)
-
-    def test_reads_every_window_in_file_order(self, state_file: Path) -> None:
-        state_file.write_text(_TWO_WINDOWS, encoding="utf-8")
-        assert open_graph_names() == ("hippo", "SCFH")
-
-    def test_ignores_a_roam_url_outside_the_windows_vector(self, state_file: Path) -> None:
-        state_file.write_text(
-            _ONE_WINDOW.rstrip("}") + ' :roam/last-visited "https://roamresearch.com/#/app/Apple"}',
-            encoding="utf-8",
+    def test_names_the_hosted_graphs_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reply: Final[str] = json.dumps(
+            {"success": True, "result": [{"name": "Apple", "type": "offline"}, {"name": "hippo", "type": "hosted"}]}
         )
+        answer_with(monkeypatch, FakeResponse(reply))
         assert open_graph_names() == ("hippo",)
 
-    def test_percent_decodes_a_graph_name(self, state_file: Path) -> None:
-        state_file.write_text(_ONE_WINDOW.replace("#/app/hippo", "#/app/my%20graph"), encoding="utf-8")
-        assert open_graph_names() == ("my graph",)
-
-    def test_no_open_window_is_an_empty_tuple(self, state_file: Path) -> None:
-        state_file.write_text("{:roam/windows [], :roam/local-api-enabled? true}", encoding="utf-8")
-        assert open_graph_names() == ()
-
-    def test_absent_file_is_unknown(self, state_file: Path) -> None:
-        assert not state_file.exists()
-        assert open_graph_names() is None
-
-    def test_file_without_the_windows_key_is_unknown(self, state_file: Path) -> None:
-        state_file.write_text("{:roam/local-api-enabled? true}", encoding="utf-8")
+    def test_no_answer_is_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, requests.exceptions.ConnectionError("Connection refused"))
         assert open_graph_names() is None
 
 
 class TestWindowStateFor:
-    def test_open_window_reports_open(self, state_file: Path) -> None:
-        state_file.write_text(_ONE_WINDOW, encoding="utf-8")
-        assert window_state_for("hippo") is WindowState.OPEN
+    def test_an_open_graph_is_open(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse(_BOTH_OPEN))
+        assert window_state_for("SCFH") is WindowState.OPEN
 
-    def test_graph_name_matches_case_insensitively(self, state_file: Path) -> None:
-        state_file.write_text(_TWO_WINDOWS, encoding="utf-8")
+    def test_graph_name_matches_case_insensitively(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse(_BOTH_OPEN))
         assert window_state_for("scfh") is WindowState.OPEN
 
-    def test_absent_graph_reports_closed(self, state_file: Path) -> None:
-        state_file.write_text(_ONE_WINDOW, encoding="utf-8")
+    def test_a_graph_roam_does_not_list_is_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse('{"success": true, "result": [{"name": "hippo", "type": "hosted"}]}'))
         assert window_state_for("SCFH") is WindowState.CLOSED
 
-    def test_unreadable_state_reports_unknown(self, state_file: Path) -> None:
+    def test_an_open_offline_graph_does_not_vouch_for_the_hosted_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, FakeResponse('{"success": true, "result": [{"name": "SCFH", "type": "offline"}]}'))
+        assert window_state_for("SCFH") is WindowState.CLOSED
+
+    def test_no_answer_is_unknown_not_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        answer_with(monkeypatch, requests.exceptions.ConnectionError("Connection refused"))
         assert window_state_for("SCFH") is WindowState.UNKNOWN
-
-    def test_closed_is_distinct_from_unknown(self, state_file: Path) -> None:
-        state_file.write_text("{:roam/windows [], :roam/local-api-enabled? true}", encoding="utf-8")
-        assert window_state_for("SCFH") is WindowState.CLOSED

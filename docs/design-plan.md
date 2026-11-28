@@ -673,6 +673,28 @@ Findings:
 
 ## Decision log
 
+- **2026-11-28 — The open-window check asks Roam, not its restore file.**
+  `--require-open-window` (and the MCP server's `ROAM_SEMANTIC_SEARCH_REQUIRE_OPEN_WINDOW`)
+  read Roam Desktop's window-restore list, `user-config.edn`, on the belief that the Local
+  API offered no graph-agnostic route and that a request naming a graph is what opens it.
+  The second half holds; the first does not. roam-mcp's `connect` asks
+  `GET /api/graphs/open`, which names no graph, needs no token, and answers
+  `{"success": true, "result": [{"name", "type"}, …]}` from Roam's live state. The restore
+  file lags: Roam writes it on its own schedule, and on 2026-11-28 it still listed only the
+  window Roam had launched with on 2026-11-25, so the SCFH window the user had just opened
+  failed the gate twice while the route listed it. `graph_windows` now asks the route
+  (5 s timeout; port from `~/.roam-local-api.json`) and keeps its three states: `OPEN` when
+  the hosted graph is listed, `CLOSED` when Roam answers without it, `UNKNOWN` when Roam
+  does not answer (not running, Local API off, an unrecognized reply) — and the gate skips
+  on both of the last two. Only `hosted` entries count, since `/api/<name>` reaches the
+  hosted graph of that name. What remains unknown is the same as before: the reply carries
+  no lock state (neither does `/api/graphs/available`, which adds only `permission`), so
+  whether an open but still-locked encrypted graph is served without a prompt is
+  unverified, and `OPEN` still clears a request rather than promising it is served.
+  That is the case Phases 4d and the 2026-09-24 entry turned on: a relaunch restoring a
+  locked graph's window. If Roam lists such a graph only once it is unlocked, this gate is
+  sufficient and a scheduled refresh could return; if it lists the restored window at
+  once, nothing has changed there. It has not yet been observed either way.
 - **2026-11-14 — Every fetch has a timeout.** In 6c's SCFH run one `file.get` went
   unanswered for 3,600 s, until Roam Desktop gave up with "Response timeout": guffin's
   `invoke_action` posted with no client timeout, and the fetch budget's `max_seconds` was

@@ -202,9 +202,9 @@ an encrypted graph, an unlock prompt that sits there waiting for a human. An hou
 scheduled refresh of a graph you keep closed therefore produces an hourly unlock prompt,
 and the request fails anyway.
 
-`--require-open-window` gates the run on Roam's window-restore list (`user-config.edn`,
-read from disk — the check itself never touches Roam), and skips unless that list names
-the graph:
+`--require-open-window` asks Roam Desktop which graphs it has open (`GET /api/graphs/open`,
+a Local API route that names no graph, so asking never opens one) and skips unless the
+graph is among them:
 
 ```bash
 roam-semantic-search refresh --graph scfh --require-open-window
@@ -212,22 +212,25 @@ roam-semantic-search refresh --graph scfh --require-open-window
 ```
 
 A skip **succeeds** (exit 0), so a scheduler records no failure and the next run simply
-retries. An unreadable list skips too — it is not a listing.
+retries. No answer — Roam Desktop not running, or its Local API off — skips too.
 
-**What the flag can and cannot do.** The check is a *necessary* condition for
-reachability, not a sufficient one, so it reduces prompts rather than abolishing them:
+**What the flag can and cannot do.** Roam's answer names each open graph and its type,
+nothing about whether an encrypted graph is unlocked, so the flag reduces prompts rather
+than abolishing them:
 
-- An **unlisted** graph is certainly unservable, and skipping it is always right.
-- A **listed** graph may still be closed or, for an encrypted graph, locked. The file is
-  a restore list — written when the window set changes, then carried across a relaunch —
-  and it records only that a window exists, never whether the graph behind it is
-  unlocked. A relaunch re-locks an encrypted graph while faithfully restoring its window,
-  so a stale listing sails through the gate and the request prompts anyway.
+- A graph Roam does not report open is certainly unservable without a new window, and
+  skipping it is always right.
+- A graph it reports open may, if encrypted, still be waiting for its password; whether
+  Roam then serves a request without prompting is unverified.
+- Only hosted graphs count: an open offline graph does not vouch for a hosted graph of the
+  same name, which is the one `/api/<name>` reaches.
 
-Nothing observable off the filesystem distinguishes a servable graph from a locked one:
-the Local API has no graph-agnostic status route, so the request itself is the only test,
-and issuing it is what raises the prompt. **A scheduled refresh of a graph you keep
-locked will therefore prompt sooner or later — the durable fix is not to schedule one.**
+Until 2026-11-28 the check read Roam's window-restore list (`user-config.edn`) from disk
+instead. Roam writes that file on its own schedule — that day it still listed only the
+window Roam had launched with three days earlier — so a graph opened since was skipped as
+closed. Nothing Roam reports tells an unlocked graph from a locked one, so for an encrypted
+graph the request itself is still the only test: **don't schedule a refresh of a graph you
+keep locked.**
 
 The flag is opt-in — an unflagged `refresh` behaves exactly as it always has — because
 an interactive refresh of a closed graph is a reasonable thing to ask for, and unlocking

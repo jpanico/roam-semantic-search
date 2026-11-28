@@ -13,8 +13,8 @@ in memory only; Vision runs on-device on the image bytes.  The per-image results
 carries numbers, the host block uid, and the file type — never recognized text, titles, or
 URLs.
 
-Refuses to run unless Roam Desktop's window-restore list names the graph, unless
-``--assume-open`` is given (the list can lag a graph opened since Roam last wrote it).
+Refuses to run unless Roam Desktop reports the graph open, unless ``--assume-open`` is given
+(a flag from when the check read Roam's window-restore list, which lagged newly opened graphs).
 
 Run with the project venv; resumable (already-measured images in ``--out`` are skipped):
 
@@ -233,7 +233,7 @@ def main() -> None:
     graph = resolve_graph(args.graph)
     open_names: Final[tuple[str, ...] | None] = open_graph_names()
     if not args.assume_open and (open_names is None or graph.name not in open_names):
-        sys.exit(f"{graph.name} is not in Roam Desktop's window list — refusing to make Roam open it")
+        sys.exit(f"Roam Desktop does not report {graph.name} open — refusing to make Roam open it")
     endpoint = api_endpoint_for(graph)
     source: Final[LocalApiGraphSource] = LocalApiGraphSource(api_endpoint=endpoint)
     words: Final[frozenset[str]] = frozenset(

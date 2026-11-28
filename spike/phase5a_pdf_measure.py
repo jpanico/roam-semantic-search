@@ -9,7 +9,7 @@ memory only — its bytes and extracted text are discarded as soon as they are m
 per-PDF results file carries numbers and the host block uid, never text, titles, or URLs (a
 Firebase URL embeds an access token, which for an unencrypted upload is a read capability).
 
-Refuses to run unless Roam Desktop's window-restore list names the graph, so it never makes
+Refuses to run unless Roam Desktop reports the graph open, so it never makes
 Roam open (or ask to unlock) a graph that is closed.
 
 Run with the project venv; resumable (already-measured PDFs in ``--out`` are skipped):
@@ -222,7 +222,7 @@ def main() -> None:
     graph = resolve_graph(args.graph)
     open_names: Final[tuple[str, ...] | None] = open_graph_names()
     if open_names is None or graph.name not in open_names:
-        sys.exit(f"{graph.name} is not in Roam Desktop's window list — refusing to make Roam open it")
+        sys.exit(f"Roam Desktop does not report {graph.name} open — refusing to make Roam open it")
     endpoint = api_endpoint_for(graph)
     source: Final[LocalApiGraphSource] = LocalApiGraphSource(api_endpoint=endpoint)
 

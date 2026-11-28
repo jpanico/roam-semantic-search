@@ -15,13 +15,14 @@ name.  A nickname resolves through Roam's own config files
 port, and that graph's bearer token, so ``--port`` and ``--token`` are needed only to
 override them or to reach a graph the registry does not know.
 
-Reaching a graph opens it: a Local API request naming a graph Roam Desktop cannot serve
-makes Roam open a window for it, which for an encrypted graph is an unlock prompt.  An
+Reaching a graph opens it: a Local API request naming a graph Roam Desktop does not have
+open makes Roam open a window for it, which for an encrypted graph is an unlock prompt.  An
 unattended ``refresh`` should therefore pass ``--require-open-window``, which skips the
-run — successfully, so a scheduler sees no failure — unless Roam's window-restore list
-names the graph.  That test only rules out the graphs Roam certainly cannot serve; being
-listed is no guarantee of being served, so the flag reduces prompts without abolishing
-them (see :mod:`roam_semantic_search.graph_windows`).
+run — successfully, so a scheduler sees no failure — unless Roam Desktop reports the graph
+open (asked of its graph-agnostic ``/api/graphs/open`` route, which touches no graph).
+Being open is no proof an encrypted graph is unlocked, so the flag rules out the graphs
+Roam certainly cannot serve without promising the rest are served
+(see :mod:`roam_semantic_search.graph_windows`).
 """
 
 import logging
@@ -113,7 +114,7 @@ RequireOpenWindowOption = Annotated[
     typer.Option(
         "--require-open-window/--no-require-open-window",
         envvar="ROAM_SEMANTIC_SEARCH_REQUIRE_OPEN_WINDOW",
-        help="Skip the run unless Roam Desktop's window-restore list names the graph",
+        help="Skip the run unless Roam Desktop reports the graph open",
     ),
 ]
 
@@ -294,9 +295,9 @@ def _open_window_refused(selector: str) -> bool:
         selector: The graph a command was asked to operate on.
 
     Returns:
-        ``True`` when Roam's window-restore list does not name the graph — or cannot be
-        read — and the run must therefore be skipped.  A ``False`` here clears the run
-        to proceed; it does not predict that the request will be served.
+        ``True`` when Roam Desktop does not report the graph open — or gives no answer —
+        and the run must therefore be skipped.  A ``False`` here clears the run to
+        proceed; it does not predict that the request will be served.
     """
     graph_name: Final[str] = _canonical_graph_name(selector)
     state: Final[WindowState] = window_state_for(graph_name)
@@ -305,7 +306,10 @@ def _open_window_refused(selector: str) -> bool:
     if state is WindowState.CLOSED:
         typer.echo(f"skipped: Roam Desktop has no window open on {graph_name}")
         return True
-    typer.echo(f"skipped: cannot tell whether Roam Desktop has a window open on {graph_name}", err=True)
+    typer.echo(
+        f"skipped: Roam Desktop did not say whether it has {graph_name} open (is it running, with its Local API on?)",
+        err=True,
+    )
     return True
 
 
@@ -335,10 +339,10 @@ def refresh(
     store is upgraded in place first, embeddings kept.
 
     Fetching reaches the graph through the Roam Local API, and a request naming a graph Roam
-    Desktop cannot serve makes it open a window — an unlock prompt, for an encrypted graph.
-    ``--require-open-window`` skips the run, successfully, unless Roam's window-restore list
-    names the graph.  That rules out the certainly-unservable graphs, not every prompt: a
-    listed graph may still be closed or locked, and only the request itself finds out.
+    Desktop does not have open makes it open a window — an unlock prompt, for an encrypted
+    graph.  ``--require-open-window`` skips the run, successfully, unless Roam Desktop reports
+    the graph open.  That rules out the certainly-unservable graphs, not every prompt: an
+    open encrypted graph may still be locked, and only the request itself finds out.
     """
     resolved_db: Final[Path] = _store_path(graph, db_path)
     if not resolved_db.exists():
