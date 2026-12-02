@@ -272,12 +272,15 @@ roam-semantic-search/
   attached images: SVGs first (6a — their text is in the XML, no OCR needed), then,
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
-- **Phase 7 — image captions: PLANNED 2026-12-02.** Add to each raster image's record a
-  short description of what it shows, written on-device by Apple's Foundation Model
-  (`fm`, macOS 27), so a photo with no text is findable by its subject and a screenshot
-  by its kind. 7a measures caption quality, speed, and search benefit; 7b builds only if
-  7a justifies it; 7c backfills. The feasibility test, design, and sub-phases are in
-  *Image captions* below.
+- **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) partly DONE 2026-12-02,
+  hippo only.** Add to each raster image's record a short description of what it shows,
+  written by a local vision model, so a photo with no text is findable by its subject and
+  a screenshot by its kind. Planned around Apple's on-device Foundation Model (`fm`,
+  macOS 27); 7a found that captions more than double how often a search finds its image,
+  from either model, but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama)
+  useful, so 7b would use qwen3-vl. Crowding with every image captioned is untested, and
+  SCFH's sample is deferred; 7b builds only if 7a justifies it; 7c backfills. The feasibility test,
+  design, sub-phases, and 7a's results are in *Image captions* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
 
@@ -765,6 +768,92 @@ identifies. Whether that helps search is the open question 7a must answer.
 - **7c — backfill.** Relaunch Roam Desktop first (the 5b crash risk); hippo in two
   500 MB runs, SCFH in one, each only while its graph is open; refresh both; rerun 7a's
   visual queries against the real indexes; record the numbers here.
+
+### Phase 7a results (2026-12-02, live hippo; SCFH deferred)
+
+Spike script: `spike/phase7a_image_caption_measure.py` (project venv; resumable; images
+fetched into memory; `fm serve` on a Unix socket in a fresh owner-only directory under
+`$TMPDIR`; numbers, and the captions and thumbnails kept only for Joe's review, in an
+owner-only work directory). Sample: 50 of hippo's 1,388 raster images, evenly spaced, 25
+that OCR found text in and 25 it found none in, each captioned three ways: Apple's
+`system` model under prompt a (the feasibility test's) and prompt b (which also asks what
+any drawn box, arrow, or highlight marks, and for specific names where the model can
+tell), and qwen3-vl 8B (Ollama, Q4_K_M) under prompt b. Joe rated the captions of 20 of
+the images (10 with OCR text, 10 without), shown blind and in random order.
+
+| Measurement | Apple, prompt a | Apple, prompt b | qwen3-vl 8B, prompt b |
+|---|---|---|---|
+| Time per image | median 1.4 s, p90 1.7 s | median 0.9 s, p90 1.7 s | median 8.3 s, p90 12.9 s |
+| Length | median 22 words | median 28 words | median 52 words |
+| Refusals and errors | 0 of 50 | 0 of 50 | 0 of 50 |
+| Joe's ratings, useful / generic / wrong | 0 / 15 / 5 | 0 / 15 / 5 | 19 / 1 / 0 |
+| — images with OCR text | 0 / 9 / 1 | 0 / 9 / 1 | 10 / 0 / 0 |
+| — images without | 0 / 6 / 4 | 0 / 6 / 4 | 9 / 1 / 0 |
+
+Fetches took a median 0.55 s. No caption in 150 matched the refusal pattern, nor a wider
+one for hedges and apologies. No call hit a rate limit, and `fm quota-usage` reports that
+quotas apply only to Private Cloud Compute.
+
+The search check: Joe wrote a search for each of the 20 rated images, each before
+reading its captions. Each search ran against four copies of hippo's store: as it is, and
+with each captioner's captions leading the 50 sampled images' records (built by the
+index's own `attachment_records`). "Found" means the image's record or its host block
+ranked in the top ten; "crowding" counts other sampled images in those top tens.
+
+| Store | Found | Ranked 1st | MRR | With OCR text: found, MRR | Without: found, MRR | Crowding |
+|---|---|---|---|---|---|---|
+| As it is | 6 / 20 | 2 | 0.15 | 6 / 10, 0.30 | 0 / 10, 0.00 | 2 |
+| Apple, prompt a | 13 / 20 | 7 | 0.47 | 8 / 10, 0.55 | 5 / 10, 0.38 | 6 |
+| Apple, prompt b | 13 / 20 | 7 | 0.47 | 8 / 10, 0.55 | 5 / 10, 0.38 | 6 |
+| qwen3-vl 8B | 13 / 20 | 6 | 0.42 | 6 / 10, 0.55 | 7 / 10, 0.30 | 6 |
+
+The two Apple prompts gave every image the same rank. That is not a bug: their store
+copies differ in 53 image records, and their top-ten lists differ around the targets,
+but the captions share the words the searches hit. A smoke test with two deliberately
+vague placeholder queries ("a screenshot") pulled 8–10 captioned images into the top
+ten.
+
+Findings:
+
+- **Captions earn their place.** They more than double how often a search finds its
+  image (6 to 13 of 20) and roughly triple MRR (0.15 to 0.42–0.47). Images without text gain
+  most: none was found as the store stands, and 5–7 of 10 are with captions.
+- **Search does not separate the captioners; accuracy does.** Apple's captions find as
+  many images as qwen3-vl's, since a search matches on generic words — the kind of image,
+  the everyday objects in it — that both supply. But Apple's captions were never rated useful and
+  were wrong on a quarter of the images — the same five under both prompts, four of them
+  without text — while qwen3-vl's were useful on 19 of 20 and wrong on none. A caption
+  is shown with its hit (`attachment_caption`), and a wrong one misleads whoever reads
+  it, so 7b would caption with qwen3-vl through Ollama, with the same Chat Completions
+  client, and the `fm serve` lifecycle drops out. Prompt b changed none of Apple's
+  ratings or ranks.
+- **Crowding is untested at full scale.** With 50 of ~1,390 images captioned, other
+  captioned images entered the 20 searches' top tens 6 times in all (as the store stands:
+  2) — small, but a full backfill captions ~28 times as many images, and vague searches
+  already crowd. The real test is the 20 searches against a store where every image has a
+  caption: 7c's rerun, or before 7b, an Apple pass over all of hippo's images (~45
+  minutes with fetches, ~1 GB through `file.get`, so relaunch Roam first) standing in for
+  qwen3-vl's. Remedies if it crowds: drop captions matching a generic pattern, or
+  weight image records down.
+- **Captioning moves from minutes to hours.** At ~8.3 s an image, hippo's ~1,390 images
+  take ~3.2 hours of captioning to backfill (Apple's model: ~30 minutes); a refresh
+  captions only new images. The default `qwen3-vl:8b` tag reasons before every answer, and neither
+  `think: false` nor `reasoning_effort: "none"` turned that off; the instruct tag
+  (`qwen3-vl:8b-instruct`, untested, another ~5 GB) should be several times faster and
+  is the first thing 7b measures.
+- **Ollama takes image parts** on its Chat Completions endpoint, but cannot decode HEIC,
+  TIFF, or AVIF, so each image goes to it as a JPEG made in memory by ImageIO, longest
+  side 1,536 px.
+- **Caption text-heavy screenshots too.** qwen3-vl's captions were rated useful on all 10
+  images with OCR text.
+- **Content-tagging is out.** Apple's `content-tagging` use case rejects images
+  (`fm respond` fails with LanguageModelError -1), and `fm respond --image` takes only a
+  file on disk, so `fm serve` was the only in-memory route to Apple's model.
+- **The Python SDK was not tried.** `apple-fm-sdk` 0.2.2 builds only against a full
+  Xcode, which this machine lacks; with Apple's model out, it no longer matters.
+
+Still open before 7b: crowding at full scale (above), and SCFH's sample (deferred
+2026-12-02).
 
 ### Risks
 
