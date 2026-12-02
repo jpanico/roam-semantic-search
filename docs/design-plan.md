@@ -272,6 +272,12 @@ roam-semantic-search/
   attached images: SVGs first (6a — their text is in the XML, no OCR needed), then,
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
+- **Phase 7 — image captions: PLANNED 2026-12-02.** Add to each raster image's record a
+  short description of what it shows, written on-device by Apple's Foundation Model
+  (`fm`, macOS 27), so a photo with no text is findable by its subject and a screenshot
+  by its kind. 7a measures caption quality, speed, and search benefit; 7b builds only if
+  7a justifies it; 7c backfills. The feasibility test, design, and sub-phases are in
+  *Image captions* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
 
@@ -658,6 +664,120 @@ Findings:
   it. Relaunch Roam before 6c's bulk pass.
 
 6a stands on its own: if raster images are not worth it, 6b and 6c are skipped.
+
+## Image captions (Phase 7 plan, 2026-12-02)
+
+Phase 6 indexes only the text an image carries. As of 6c, 556 of hippo's 1,355 raster
+images and 279 of SCFH's 353 have none and so no record at all, and an image with text is
+findable only by its words, never by what it shows. Phase 7 adds to each raster image's
+record a short description written by a local vision-language model.
+
+### Feasibility test (2026-12-02, live hippo)
+
+Apple's on-device Foundation Model is open to scripts on macOS 27 through `/usr/bin/fm`:
+model `system` ("AFM 3 Core Advanced"), once its license has been accepted machine-wide
+with `sudo fm license` (Joe did, 2026-12-02). Images went inline, as base64 data URLs, to
+`fm serve`'s Chat Completions endpoint on 127.0.0.1 — in memory, no image file written —
+with one fixed prompt (one or two plain sentences: what the image shows, notable objects,
+setting, kind of image; only what is visible) at temperature 0. Scripts stayed in the
+session scratchpad; nothing was committed.
+
+| Measurement | Result |
+|---|---|
+| Sample | 5 macOS system pictures, then 14 hippo raster images, evenly spaced: 10 that OCR found no text in, 4 it did. SCFH was closed and not touched. |
+| Time | hippo median 1.1 s per image, max 1.6 s (0.3–2.2 MB images), round trip included; a one-shot `fm respond` process 1–2 s |
+| Accuracy | 6 checked by eye (2 system, 4 hippo): nothing invented; the Golden Gate Bridge named |
+| Specificity | names objects and setting ("copper pipes and a gray tank in a room", "a large tree with green leaves in a grassy area") but not always the subject or intent: a prickly-pear pad became "a green surface with several brown objects and shadows"; a red box drawn around one shrub went unmentioned; a metal lath with screws became "a metal grate with small holes and debris" |
+| Images with text | adds the document's kind, which OCR lacks: "a statement of account from MedRite Urgent Care, showing a total amount of $20.00", "a medical bill with handwritten text" |
+| Transport | `fm serve --socket` bound nothing on the session's 135-char scratch path (macOS caps a Unix socket path at 104 chars); TCP on 127.0.0.1 worked |
+| Models | `system` available; `pcc` (Private Cloud Compute) unavailable outside Terminal — and never to be used, since it takes the image off the machine |
+
+So on-device captioning is fast enough to be routine (~25 min for hippo's images,
+~6 for SCFH's) and accurate where it speaks, but generic: it describes, it rarely
+identifies. Whether that helps search is the open question 7a must answer.
+
+### Design
+
+- **Captioner.** Apple's `system` model through `fm serve`, which a captioning run starts
+  as a child process and stops when it ends, listening on a Unix socket in a fresh
+  owner-only directory under `$TMPDIR` (short enough for the 104-char limit; unlike TCP on
+  loopback, it shuts out other local users). Every request names model `system`, and the
+  client refuses any other, so no image can reach Private Cloud Compute. Ollama exposes the
+  same Chat Completions API, so one client should also drive an Ollama vision model (that
+  it takes image parts there is for 7a to confirm) — the fallback if 7a finds Apple's model
+  wanting. 7a also looks at Apple's
+  Python SDK, which would caption in-process with no server to manage.
+- **Availability.** Captioning needs macOS 27 or later, Apple Intelligence on, and the
+  `fm` license accepted; `fm serve`'s `/health` says whether `system` is available. Where
+  it is not, a run warns and goes on without captions, as OCR does where Vision is
+  missing.
+- **Prompt.** What is visible, in one or two sentences, plus anything drawn on the image —
+  boxes, arrows, circles, highlights — since that marks what the picture is for. The
+  purpose itself comes from the host block's breadcrumb, which already leads the record's
+  embed input; the caption does not guess at it. 7a compares two prompts and the model's
+  `content-tagging` use case.
+- **Refusals.** The system model has guardrails, and a refusal or apology must never be
+  indexed as a description. A guardrail error, an empty reply, or a reply matching a
+  refusal pattern counts as no caption. 7a measures how often it happens — medical
+  documents and photos of people are the likely cases.
+- **Cache.** The attachment text cache goes to schema v4, migrated in place, adding
+  `caption`, `caption_version` (0 for none), and `caption_model`. Captions are versioned
+  apart from OCR (`CAPTION_VERSION`, bumped for a new prompt or model), so a change
+  re-captions images without touching PDFs. A failed caption leaves `caption_version` at
+  0 for the next run to retry; the OCR result still lands. A macOS update that changes
+  the model does not by itself trigger re-captioning — that would be a surprise 1 GB
+  refetch — but `caption_model` records which model wrote each caption.
+- **Fetching.** Raster images only. A run with captions on fetches an image whose
+  caption is missing or older than `CAPTION_VERSION`, and one fetch feeds both OCR and
+  the caption, so a new image costs one fetch. Image bytes are not kept, so the ~1,700
+  images already OCR'd must be fetched once more (~1 GB), under the existing budgets.
+- **Records.** An image record's text becomes its caption, then its OCR text; its embed
+  input is the breadcrumb, `Image "<upload name>"`, the caption, then the OCR text, so the
+  caption always leads chunk 0. An image with a caption but no OCR text now yields a
+  record (today it yields none). Keyword ranking sees the caption's words too. Hits gain
+  `attachment_caption`, so a reader can tell what the model described from what the image
+  says.
+- **Where it runs.** The CLI only: `build`, `refresh`, and `extract-pdfs` caption by
+  default where the model is available (`--captions/--no-captions`); the MCP server never
+  does, as with OCR.
+- **Privacy.** Images stay in memory and go only to the on-device model, over a private
+  socket; captions live in the owner-only cache and index, like OCR text. The `fm` terms
+  bar programmatic use of Apple models "except as expressly permitted"; `fm serve`, the
+  `fm` CLI, and its Python SDK are Apple's documented routes for scripts (WWDC26 session
+  334, "Build AI-powered scripts with the fm CLI and Python SDK").
+
+### Sub-phases
+
+- **7a — measure.** `spike/phase7a_image_caption_measure.py`, resumable, in memory like
+  6b's: ~50 raster images per graph, evenly spaced, half with OCR text, each captioned by
+  Apple's model under two prompts and by one Ollama vision model for comparison. Record
+  time, refusals, caption length, and — over a run of 100+ calls — any rate limit or
+  quota (`fm quota-usage`). Joe spot-checks ~20 captions per graph for accuracy; the
+  results file keeps numbers only, and captions are shown for review, then discarded. The
+  search check decides it: ~10 visual queries per graph with known target images ("copper
+  pipes in the basement", "the oak tree"), ranked against a scratch copy of the store with
+  and without caption records; a caption earns its place if targets rise and unrelated
+  image records do not crowd the top ten. Also settle the captioner (Apple, Ollama, or
+  both), the prompt, the Python SDK, and whether text-heavy screenshots are captioned.
+- **7b — build, only if 7a justifies it.** The captioner client and its `fm serve`
+  lifecycle, cache v4, the fetch rule, records and `attachment_caption`, the CLI flag,
+  README. Unit tests use a fake captioner; no model runs in the suite.
+- **7c — backfill.** Relaunch Roam Desktop first (the 5b crash risk); hippo in two
+  500 MB runs, SCFH in one, each only while its graph is open; refresh both; rerun 7a's
+  visual queries against the real indexes; record the numbers here.
+
+### Risks
+
+- **Generic captions crowd results.** "A photo of a room" on hundreds of images could
+  make near-duplicate records that surface for any vague query. 7a's search check is the
+  test; dropping captions below a word count, or matching a generic pattern, is the
+  remedy if needed.
+- **A refusal indexed as fact** — guarded above, but a new phrasing could slip through;
+  7a collects the refusals actually seen.
+- **The model moves with macOS.** Caption style can change across OS updates, leaving a
+  mixed corpus until a deliberate `CAPTION_VERSION` bump.
+- **Roam Desktop under another ~1 GB of `file.get`** — relaunch first, and keep the byte
+  budgets (5b, 6c).
 
 ## Open questions
 
