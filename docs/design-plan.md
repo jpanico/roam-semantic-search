@@ -273,14 +273,16 @@ roam-semantic-search/
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
 - **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) DONE 2026-12-02 on
-  hippo, SCFH deferred; 7b (build) DONE 2026-12-02; 7c (backfill) next.** Add to each raster image's record a short description of what
+  hippo, SCFH deferred; 7b (build) DONE 2026-12-02; 7c (backfill) DONE on hippo
+  2026-12-03, SCFH next.** Add to each raster image's record a short description of what
   it shows, written by a local vision model, so a photo with no text is findable by its
   subject and a screenshot by its kind. Planned around Apple's on-device Foundation Model
   (`fm`, macOS 27); 7a found that captions more than double how often a search finds its
   image, from either model, and do not crowd results even with every image captioned,
   but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama) useful, so 7b built
-  captioning on qwen3-vl through Ollama. 7c backfills. The feasibility test,
-  design, sub-phases, and 7a's results are in *Image captions* below.
+  captioning on qwen3-vl through Ollama. 7c captioned 1,386 of hippo's 1,388 images, and
+  Joe's image searches now find 12 of 20 targets, up from 6. The feasibility test,
+  design, sub-phases, and 7a's and 7c's results are in *Image captions* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
 
@@ -820,7 +822,8 @@ qwen3-vl.
       first on both legs. It has no OCR text, so it had no record before.
 - **7c — backfill.** Relaunch Roam Desktop first (the 5b crash risk); hippo in two
   500 MB runs, SCFH in one, each only while its graph is open; refresh both; rerun 7a's
-  visual queries against the real indexes; record the numbers here.
+  visual queries against the real indexes; record the numbers here. **Hippo DONE
+  2026-12-03; SCFH waits for its graph to be open.** Results in *Phase 7c results* below.
 
 ### Phase 7a results (2026-12-02, live hippo; SCFH deferred)
 
@@ -938,8 +941,74 @@ The pass also showed:
   some 0.9 GB of images through `file.get` since its launch that morning, without a
   failed fetch. 7c's runs are within that, but relaunching first still stands.
 
-Still open: SCFH's sample (deferred 2026-12-02; 7b went ahead on hippo's results). For
-7c: ordinary searches in the rerun.
+Still open: SCFH's sample (deferred 2026-12-02; 7b went ahead on hippo's results). 7c's
+rerun added ordinary searches (*Phase 7c results*).
+
+### Phase 7c results (2026-12-03, live hippo; SCFH to come)
+
+**Backfill.** Roam Desktop was relaunched first (2026-12-02 20:51), then two
+`extract-pdfs --require-open-window` runs went under the 500 MB default, with hippo open
+throughout:
+
+| Run | Fetched | Time | Captioned | Failed |
+|---|---|---|---|---|
+| 1 | 787 attachments, 502 MB (budget reached) | 2 h 13 min | 779 | 1 (timeout) |
+| 2 | 608 attachments, 380 MB (nothing left) | 1 h 44 min | 607 | 1 (timeout) |
+
+- **Pace.** About 10 s an image, fetch and OCR included. The PDFs uploaded since the last
+  refresh came along in run 1.
+- **Coverage.** 1,386 of hippo's 1,388 raster images carry a caption: 816 with OCR text,
+  570 without. None was declined, and none matched the refusal pattern. Captions run a
+  median 56 words (p90 77, max 120). Of the other two, one is the looping image below,
+  and one has failed to fetch since 2026-11-14 (a run retries it only with
+  `--retry-failed`).
+- **Roam Desktop held up.** Its main process went from 240 MB at launch to 468 MB after
+  run 1 and 448 MB after run 2, with no failed fetch.
+- **One image never gets an answer.** Run 1's timeout was captioned in run 2. Run 2's
+  image times out every time: through `/v1/chat/completions`, qwen3-vl reasons without
+  end. In 300 s it wrote 47,613 characters of reasoning and no answer; only 65 of its
+  483 sentences were distinct, and one came 51 times. Through Ollama's native
+  `/api/chat`, the same JPEG finished in 22 s (940 tokens). Greedy decoding repeats the
+  loop on every run, and a failed caption is not recorded, so each CLI run spends 120 s
+  on it. The remedy, not yet built: cap the reply's tokens, and record a reply cut off
+  before any answer as declined.
+
+**Refresh.** `refresh --require-open-window --no-captions` upgraded the store from v3 to
+v4 in place and re-embedded 1,712 records in 40 s (13 deleted; 44,468 in all). Image
+records went from 937 to 1,489, on 1,395 host blocks (834 before); 571 of them carry a
+caption and no OCR text.
+
+**Search rerun.** Joe's 20 image searches ran against a copy of the store from before
+the backfill and against the refreshed store. Found, crowding, and "non-image results
+kept" are measured as in 7a; 7a's simulation is shown for comparison.
+
+| Store | Found | Ranked 1st | MRR | Other image hits per search (max) | Searches with 4+ | Non-image results kept |
+|---|---|---|---|---|---|---|
+| Before 7c | 6 / 20 | 2 | 0.15 | 1.2 (7) | 3 | 170 / 170 |
+| After 7c (qwen3-vl, every image) | 12 / 20 | 5 | 0.34 | 2.5 (9) | 5 | 134 / 170 |
+| 7a: Apple's captions, every image | 13 / 20 | 6 | 0.40 | 2.0 (9) | 5 | 141 / 170 |
+| 7a: qwen3-vl's, the 50 sampled only | 13 / 20 | 6 | 0.42 | — | — | — |
+
+- **Images without text gain most.** None of the 10 was found before; 6 are now. The
+  6 images with text that were already found all rose or held (3rd to 1st twice, 5th
+  to 4th, 10th to 6th).
+- **Captioning every image costs a little, as 7a predicted.** Against qwen3-vl's
+  sample-only captions, one target fell out (from 10th) and five slipped, by one to four
+  places (the most: 1st to 4th, 2nd to 6th).
+- **Crowding is slightly higher than in 7a's simulation.** Other images took 2.5 places
+  in a top ten against 2.0, and 36 of 170 earlier non-image results left against 29.
+  qwen3-vl's captions run about twice as long as Apple's. The extra hits stay
+  concentrated: 14 of the 20 searches have at most two other images.
+- **Ordinary searches are untouched.** Joe wrote none, so 20 were drawn mechanically:
+  the titles of 20 non-daily pages with at least 5 records, evenly spread by a hash of
+  the title. "Found" means a record of that page ranks in the top ten. Before and after:
+  20 of 20 found, 15 first, MRR 0.85. No other page's image entered any top ten, and 70
+  of 74 other non-image results stayed. A page's title is an easy search for that page,
+  so this shows captions do not intrude where the notes match well. It does not show
+  their effect on vaguer searches.
+
+Still open: SCFH's backfill and refresh, which need SCFH open in Roam Desktop; the
+looping image's remedy.
 
 ### Risks
 
