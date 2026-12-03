@@ -15,6 +15,7 @@ from PIL import Image
 from roam_semantic_search import caption
 from roam_semantic_search.caption import (
     CAPTION_MAX_CHARS,
+    CAPTION_MAX_TOKENS,
     CAPTION_PROMPT,
     CAPTION_REQUEST,
     Caption,
@@ -43,9 +44,11 @@ class FakeResponse:
         return self._body
 
 
-def chat_reply(content: object) -> dict[str, object]:
-    """A Chat Completions response whose assistant message says *content*."""
-    return {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
+def chat_reply(content: object, finish_reason: str = "stop") -> dict[str, object]:
+    """A Chat Completions response whose assistant message says *content*, ended for *finish_reason*."""
+    return {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}]
+    }
 
 
 def answer_with(
@@ -151,6 +154,7 @@ class TestOllamaCaptioner:
             "model": "qwen3-vl:8b",
             "stream": False,
             "temperature": 0,
+            "max_tokens": CAPTION_MAX_TOKENS,
             "messages": [
                 {"role": "system", "content": CAPTION_PROMPT},
                 {
@@ -181,6 +185,21 @@ class TestOllamaCaptioner:
         readable_images(monkeypatch)
         answer_with(monkeypatch, FakeResponse(chat_reply(None)))
         assert OllamaCaptioner()(b"image") == Caption(CaptionOutcome.DECLINED, error="empty reply")
+
+    @pytest.mark.parametrize("content", ["", None, "<think>The pattern repeats, so the pattern"])
+    def test_a_reply_cut_off_before_any_answer_is_declined(
+        self, monkeypatch: pytest.MonkeyPatch, content: str | None
+    ) -> None:
+        readable_images(monkeypatch)
+        answer_with(monkeypatch, FakeResponse(chat_reply(content, finish_reason="length")))
+        assert OllamaCaptioner()(b"image") == Caption(
+            CaptionOutcome.DECLINED, error=f"cut off at {CAPTION_MAX_TOKENS} tokens before any answer"
+        )
+
+    def test_a_reply_cut_off_mid_answer_keeps_what_it_said(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        readable_images(monkeypatch)
+        answer_with(monkeypatch, FakeResponse(chat_reply(_SHED, finish_reason="length")))
+        assert OllamaCaptioner()(b"image") == Caption(CaptionOutcome.CAPTIONED, text=_SHED)
 
     @pytest.mark.parametrize(
         "reply",

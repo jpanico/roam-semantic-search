@@ -273,18 +273,19 @@ roam-semantic-search/
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
 - **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) DONE 2026-12-02 on
-  hippo, SCFH deferred; 7b (build) DONE 2026-12-02; 7c (backfill) DONE on hippo
-  2026-12-03, SCFH next.** Add to each raster image's record a short description of what
+  hippo, SCFH deferred; 7b (build) DONE 2026-12-02; 7c (backfill) DONE
+  2026-12-03.** Add to each raster image's record a short description of what
   it shows, written by a local vision model, so a photo with no text is findable by its
   subject and a screenshot by its kind. Planned around Apple's on-device Foundation Model
   (`fm`, macOS 27); 7a found that captions more than double how often a search finds its
   image, from either model, and do not crowd results even with every image captioned,
   but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama) useful, so 7b built
-  captioning on qwen3-vl through Ollama. 7c captioned 1,386 of hippo's 1,388 images, and
-  Joe's image searches now find 12 of 20 targets, up from 6. The feasibility test,
+  captioning on qwen3-vl through Ollama. 7c captioned 1,386 of hippo's 1,388 images and
+  356 of SCFH's 357, and Joe's image searches on hippo now find 12 of 20 targets, up
+  from 6. The feasibility test,
   design, sub-phases, and 7a's and 7c's results are in *Image captions* below.
-- **Phase 8 — Apple Photos library: PLANNED 2026-12-03; 8a (measure) next, once 7c's
-  SCFH run has freed the GPU.** Index the local Photos library with Phase 7's machinery,
+- **Phase 8 — Apple Photos library: PLANNED 2026-12-03; 8a (measure) next.** Index the
+  local Photos library with Phase 7's machinery,
   adding what Roam's images lack: who is in a photo, where, and when. Measurements,
   design, and sub-phases are in *Apple Photos* below.
 
@@ -826,8 +827,8 @@ qwen3-vl.
       first on both legs. It has no OCR text, so it had no record before.
 - **7c — backfill.** Relaunch Roam Desktop first (the 5b crash risk); hippo in two
   500 MB runs, SCFH in one, each only while its graph is open; refresh both; rerun 7a's
-  visual queries against the real indexes; record the numbers here. **Hippo DONE
-  2026-12-03; SCFH waits for its graph to be open.** Results in *Phase 7c results* below.
+  visual queries against the real indexes; record the numbers here. **DONE 2026-12-03**
+  (hippo, then SCFH). Results in *Phase 7c results* below.
 
 ### Phase 7a results (2026-12-02, live hippo; SCFH deferred)
 
@@ -948,7 +949,7 @@ The pass also showed:
 Still open: SCFH's sample (deferred 2026-12-02; 7b went ahead on hippo's results). 7c's
 rerun added ordinary searches (*Phase 7c results*).
 
-### Phase 7c results (2026-12-03, live hippo; SCFH to come)
+### Phase 7c results (2026-12-03, live hippo and SCFH)
 
 **Backfill.** Roam Desktop was relaunched first (2026-12-02 20:51), then two
 `extract-pdfs --require-open-window` runs went under the 500 MB default, with hippo open
@@ -968,14 +969,24 @@ throughout:
   `--retry-failed`).
 - **Roam Desktop held up.** Its main process went from 240 MB at launch to 468 MB after
   run 1 and 448 MB after run 2, with no failed fetch.
-- **One image never gets an answer.** Run 1's timeout was captioned in run 2. Run 2's
-  image times out every time: through `/v1/chat/completions`, qwen3-vl reasons without
-  end. In 300 s it wrote 47,613 characters of reasoning and no answer; only 65 of its
-  483 sentences were distinct, and one came 51 times. Through Ollama's native
-  `/api/chat`, the same JPEG finished in 22 s (940 tokens). Greedy decoding repeats the
-  loop on every run, and a failed caption is not recorded, so each CLI run spends 120 s
-  on it. The remedy, not yet built: cap the reply's tokens, and record a reply cut off
-  before any answer as declined.
+- **An image can send the model into a loop.** Run 1's timeout was captioned in run 2.
+  Run 2's image times out every time: through `/v1/chat/completions`, qwen3-vl reasons
+  without end. In 300 s it wrote 47,613 characters of reasoning and no answer; only 65
+  of its 483 sentences were distinct, and one came 51 times. Through Ollama's native
+  `/api/chat`, the same JPEG finished in 22 s (940 tokens). SCFH's run (below) hit a
+  second such image, so it is 2 of 1,744 across both graphs. The cause is not settled.
+  The model's own defaults (temperature 1, top_k 20, top_p 0.95) are overridden by
+  temperature 0 on both paths, so the likelier difference is how each endpoint lays out
+  the prompt, and either endpoint could loop on some other image. Greedy decoding repeats
+  the loop on every run, and a failed caption is not recorded, so each CLI run spent
+  120 s on each. **Remedy, built 2026-12-03:** the request caps the reply at 2,048 tokens
+  (`CAPTION_MAX_TOKENS`), well above a normal caption's (the two needed 940 and 538
+  through `/api/chat`), and a reply cut off before any answer is recorded as declined.
+  Ollama counts reasoning tokens against the cap, so a loop ends with
+  `finish_reason: "length"` and empty content. Live, hippo's image was declined in 47.6 s
+  and SCFH's in 48.3 s, both recorded at caption version 1; the next run of each needed
+  no extraction. Under greedy decoding the cap leaves every caption that ends before it
+  unchanged, so `CAPTION_VERSION` stays 1.
 
 **Refresh.** `refresh --require-open-window --no-captions` upgraded the store from v3 to
 v4 in place and re-embedded 1,712 records in 40 s (13 deleted; 44,468 in all). Image
@@ -1011,8 +1022,27 @@ kept" are measured as in 7a; 7a's simulation is shown for comparison.
   so this shows captions do not intrude where the notes match well. It does not show
   their effect on vaguer searches.
 
-Still open: SCFH's backfill and refresh, which need SCFH open in Roam Desktop; the
-looping image's remedy.
+**SCFH** (06:54–07:57, with SCFH open; Roam Desktop not relaunched, since its main
+process was well within 7a's range):
+
+- **Backfill.** One `extract-pdfs --require-open-window` run fetched all 357 raster
+  images (184 MB) in 63 minutes, about 10.5 s an image.
+- **Coverage.** 356 carry a caption: 71 with OCR text, 285 without. None was declined.
+  Captions run a median 48 words (p90 69, max 134). The one left loops like hippo's
+  (above): in 200 s it wrote 35,324 characters of reasoning, and only 68 of 271
+  sentences were distinct. Through `/api/chat` it finished in 14 s (538 tokens).
+- **Roam Desktop held up.** Its main process, up for 10 hours by then, stayed between
+  235 and 575 MB.
+- **Refresh.** It upgraded the store to v4 in place and re-embedded 366 records in 6 s
+  (17,540 in all). Image records went from 97 to 383, on 374 host blocks (88 before);
+  288 of them carry a caption and no OCR text.
+- **Search.** SCFH has no rated image searches, since its 7a sample stays deferred, so
+  only the ordinary check ran. 20 page-title searches, drawn as for hippo, found 18
+  pages before and after, 12 first, MRR 0.71. One image entered one top ten, and 83 of
+  84 other non-image results stayed.
+
+Still open: an image-search check on SCFH, which needs searches Joe writes for SCFH
+images he remembers. (The looping images' remedy is built; see above.)
 
 ### Risks
 

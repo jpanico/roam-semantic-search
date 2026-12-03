@@ -16,8 +16,9 @@ A refusal or apology must never be indexed as a description, so every reply is j
 (:func:`judged_reply`), and every image ends one of three ways (:class:`CaptionOutcome`):
 
 - **Captioned.** A usable caption.
-- **Declined.** The model answered with nothing usable, or the image could not be decoded.
-  The same image would get the same answer, so it is not asked again.
+- **Declined.** The model answered with nothing usable, reasoned to the token cap
+  (:data:`CAPTION_MAX_TOKENS`) without answering, or the image could not be decoded.  The
+  same image would get the same answer, so it is not asked again.
 - **Failed.** No answer: Ollama unreachable, an HTTP error, or a timeout.  Worth retrying.
 
 Public symbols:
@@ -27,6 +28,7 @@ Public symbols:
 - :data:`CAPTION_PROMPT` / :data:`CAPTION_REQUEST` — the system prompt and the user turn.
 - :data:`CAPTION_TIMEOUT_SECONDS` — the longest one caption waits for the model.
 - :data:`CAPTION_IMAGE_MAX_PIXELS` — the longest side, in pixels, of the image sent.
+- :data:`CAPTION_MAX_TOKENS` — the most tokens a reply may run to, reasoning included.
 - :data:`CAPTION_MAX_CHARS` — the length a caption is cut to, at a word.
 - :data:`REFUSAL_RE` — a reply that refuses or apologizes rather than describes.
 - :class:`CaptionOutcome` — captioned, declined, or failed.
@@ -85,6 +87,15 @@ CAPTION_TIMEOUT_SECONDS: Final[float] = 120.0
 CAPTION_IMAGE_MAX_PIXELS: Final[int] = 1536
 """The longest side, in pixels, of the JPEG sent to the model (7a's size)."""
 
+CAPTION_MAX_TOKENS: Final[int] = 2048
+"""The most tokens a reply may run to, reasoning included (Ollama counts both).
+
+On a rare image qwen3-vl reasons without end — 2 of 1,744 in 7c's backfill — and a reply
+that never answers would time out on every run.  The cap stops it in about 50 s, and a
+reply cut off before any answer is declined.  Ordinary replies stay far below it: the two
+looping images took 538 and 940 tokens when they did answer, through ``/api/chat``.  Under
+greedy decoding a cap leaves every reply that ends before it unchanged."""
+
 CAPTION_MAX_CHARS: Final[int] = 1000
 """The length a caption is cut to, at a word: twice the longest 7a saw (476 chars), so only a runaway reply is cut."""
 
@@ -92,6 +103,9 @@ _JPEG_QUALITY: Final[float] = 0.75
 _SHOW_TIMEOUT_SECONDS: Final[float] = 10.0
 _ERROR_MAX_CHARS: Final[int] = 300
 _VISION_CAPABILITY: Final[str] = "vision"
+_EMPTY_REPLY: Final[str] = "empty reply"
+_CUT_OFF: Final[str] = "length"
+"""The Chat Completions ``finish_reason`` of a reply stopped by ``max_tokens``."""
 
 REFUSAL_RE: Final[regex.Pattern[str]] = regex.compile(
     r"^\s*(?:I'?m sorry|I am sorry|sorry\b|I (?:can(?:no|')t|am unable|'m unable|won'?t)|unfortunately\b|as an AI)"
@@ -227,26 +241,40 @@ def judged_reply(reply: str) -> Caption:
         _WHITESPACE_RUN_RE.sub(" ", _THINK_BLOCK_RE.sub(" ", reply)).strip(), CAPTION_MAX_CHARS
     )
     if not text:
-        return Caption(CaptionOutcome.DECLINED, error="empty reply")
+        return Caption(CaptionOutcome.DECLINED, error=_EMPTY_REPLY)
     if REFUSAL_RE.search(text):
         return Caption(CaptionOutcome.DECLINED, error=f"refusal: {text[:_ERROR_MAX_CHARS]}")
     return Caption(CaptionOutcome.CAPTIONED, text=text)
 
 
-def _reply_text(body: object) -> str | None:
-    """The assistant message's text in a Chat Completions response, or ``None`` when it has none."""
+def _first_choice(body: object) -> dict[str, object] | None:
+    """The first choice of a Chat Completions response, or ``None`` when it has none."""
     if not is_json_object(body):
         return None
     choices: Final[object] = body.get("choices")
     if not isinstance(choices, list) or not choices or not is_json_object(choices[0]):
         return None
-    message: Final[object] = choices[0].get("message")
+    return choices[0]
+
+
+def _reply_text(body: object) -> str | None:
+    """The assistant message's text in a Chat Completions response, or ``None`` when it has none."""
+    choice: Final[dict[str, object] | None] = _first_choice(body)
+    if choice is None:
+        return None
+    message: Final[object] = choice.get("message")
     if not is_json_object(message):
         return None
     content: Final[object] = message.get("content")
     if content is None:
         return ""
     return content if isinstance(content, str) else None
+
+
+def _cut_off(body: object) -> bool:
+    """Whether a Chat Completions response stopped at ``max_tokens`` rather than ending."""
+    choice: Final[dict[str, object] | None] = _first_choice(body)
+    return choice is not None and choice.get("finish_reason") == _CUT_OFF
 
 
 class OllamaCaptioner:
@@ -318,8 +346,9 @@ class OllamaCaptioner:
             image: The image's bytes, in any format ImageIO reads.
 
         Returns:
-            The caption attempt: declined for an image ImageIO cannot read or a reply with
-            nothing usable, failed when Ollama gives no usable answer.
+            The caption attempt: declined for an image ImageIO cannot read, a reply with
+            nothing usable, or one cut off at :data:`CAPTION_MAX_TOKENS` before it answered;
+            failed when Ollama gives no usable answer.
         """
         jpeg: Final[bytes | None] = jpeg_image(image)
         if jpeg is None:
@@ -329,6 +358,7 @@ class OllamaCaptioner:
             "model": self._model,
             "stream": False,
             "temperature": 0,
+            "max_tokens": CAPTION_MAX_TOKENS,
             "messages": [
                 {"role": "system", "content": CAPTION_PROMPT},
                 {
@@ -350,11 +380,15 @@ class OllamaCaptioner:
             return Caption(
                 CaptionOutcome.FAILED, error=f"HTTP {response.status_code}: {response.text}"[:_ERROR_MAX_CHARS]
             )
-        reply: str | None
+        body: object
         try:
-            reply = _reply_text(response.json())
+            body = response.json()
         except ValueError:
-            reply = None
+            body = None
+        reply: Final[str | None] = _reply_text(body)
         if reply is None:
             return Caption(CaptionOutcome.FAILED, error=f"unreadable reply: {response.text}"[:_ERROR_MAX_CHARS])
-        return judged_reply(reply)
+        judged: Final[Caption] = judged_reply(reply)
+        if judged.error == _EMPTY_REPLY and _cut_off(body):
+            return Caption(CaptionOutcome.DECLINED, error=f"cut off at {CAPTION_MAX_TOKENS} tokens before any answer")
+        return judged

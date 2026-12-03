@@ -205,7 +205,10 @@ server. A caption takes 6–15 s an image, so captioning is CLI-only, like OCR:
 before captions existed is fetched once more for its caption; one fetch serves both OCR
 and caption, and each keeps what the cache already has for the other. A reply that is
 empty or refuses ("I'm sorry, I can't…") is never indexed as a description; it is
-recorded as `declined` and not asked again. A caption with no answer (Ollama down, an
+recorded as `declined` and not asked again. So is a reply cut off at 2,048 tokens before
+it answered: on a rare image the model reasons without end, and the cap stops it in about
+50 s rather than letting it time out on every run. An ordinary caption uses well under a
+thousand tokens. A caption with no answer (Ollama down, an
 HTTP error, or 120 s without a reply) is retried by the next run, and three in a row stop
 captioning for the rest of the run. Where Ollama is not running or the model is not
 pulled, a run says so and goes on without captions.
