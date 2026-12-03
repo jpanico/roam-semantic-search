@@ -12,7 +12,8 @@ first fetches the PDFs its PDF text cache lacks, up to that budget; and given
 ``max_pdf_embeds``, it embeds at most that many PDF chunk records, deferring the rest to
 the next refresh.  Page and block records are never deferred: an edit always lands.
 OCR of scanned pages is off unless asked for (``ocr=True``), since it costs about a second
-a page; the interactive budget never asks.  A
+a page, and so are image captions (a ``captioner``), at several seconds an image; the
+interactive budget asks for neither.  A
 failure while fetching PDFs never fails the refresh — it is reported, and the refresh
 proceeds on what the cache already holds.  Hash diffing is the sole
 selector — no timestamp heuristics — because a record's embeddable input can change
@@ -43,6 +44,7 @@ from guffin.roam.local_api_source import LocalApiGraphSource
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, validate_call
 
+from roam_semantic_search.caption import Captioner, CaptionOutcome
 from roam_semantic_search.embed import DEFAULT_OLLAMA_URL, embed_texts
 from roam_semantic_search.fetch import fetch_graph
 from roam_semantic_search.normalize import (
@@ -109,6 +111,7 @@ class RefreshSummary(BaseModel):
         pdf_fetched_count: PDFs fetched (and their text cached) by this refresh.
         pdf_pending_count: PDFs the cache still lacks because the fetch budget ran out.
         embed_deferred_count: PDF chunk records left for a later refresh by the embed cap.
+        captioned_count: Images this refresh captioned.
         pdf_error: Why fetching PDFs stopped early, when it failed; the refresh went on
             with what the cache already held.
     """
@@ -122,6 +125,7 @@ class RefreshSummary(BaseModel):
     pdf_fetched_count: int = 0
     pdf_pending_count: int = 0
     embed_deferred_count: int = 0
+    captioned_count: int = 0
     pdf_error: str | None = None
 
 
@@ -181,7 +185,7 @@ def budgeted_embeds(
     return now, deferred
 
 
-@validate_call
+@validate_call(config=ConfigDict(arbitrary_types_allowed=True))
 def refresh_store(
     db_path: Path,
     api_endpoint: ApiEndpoint,
@@ -192,10 +196,11 @@ def refresh_store(
     pdf_fetch_budget: PdfFetchBudget | None = None,
     max_pdf_embeds: int | None = None,
     ocr: bool = False,
+    captioner: Captioner | None = None,
 ) -> RefreshSummary:
     """Plan and apply an incremental refresh against a store.
 
-    Upgrades a schema-v2 store in place first.  Fetches and normalizes the whole graph,
+    Upgrades a schema-v2 or v3 store in place first.  Fetches and normalizes the whole graph,
     adds a record per chunk of every attached PDF the PDF text cache holds, embeds exactly
     the records the plan selects (with the store's own model), upserts them, deletes
     vanished records, and stamps the refresh moment and record count into the store's meta.
@@ -218,6 +223,8 @@ def refresh_store(
             ``None`` for no cap.
         ocr: Whether the PDF fetch OCRs scanned pages (on-device, about a second a page),
             refetching cached PDFs whose blank pages no current OCR has read.
+        captioner: What captions raster images during the fetch (several seconds an image),
+            refetching images that have no current caption; ``None`` captions none.
 
     Returns:
         The refresh summary.
@@ -247,6 +254,7 @@ def refresh_store(
                     LocalApiGraphSource(api_endpoint=api_endpoint),
                     budget=pdf_fetch_budget,
                     ocr=ocr,
+                    captioner=captioner,
                 )
             except (RuntimeError, requests.exceptions.RequestException) as error:
                 logger.warning("fetching PDFs failed; refreshing from the cached PDF text: %s", error)
@@ -286,5 +294,6 @@ def refresh_store(
         pdf_fetched_count=extraction.extracted_count if extraction is not None else 0,
         pdf_pending_count=extraction.pending_count if extraction is not None else 0,
         embed_deferred_count=len(deferred),
+        captioned_count=extraction.captions.get(CaptionOutcome.CAPTIONED, 0) if extraction is not None else 0,
         pdf_error=pdf_error,
     )

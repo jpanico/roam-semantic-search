@@ -9,8 +9,9 @@ order, and skip rules applied (system pages, daily notes on request, blocks left
 by cleanup).
 
 Attachments contribute records of their own: :func:`attachment_records` turns the cached
-text of each PDF a block embeds and each SVG it names (:mod:`roam_semantic_search.pdf_text`)
-into one record per chunk of a page, set in its host block's context.  Attachment text
+text of each PDF a block embeds and each image it names (:mod:`roam_semantic_search.pdf_text`)
+into one record per chunk of a page, set in its host block's context.  A raster image's
+caption, when it has one, leads each of its records' embed input and has a field of its own.  Attachment text
 never folds into any other record's descendant text — a long PDF would swamp every
 ancestor and page record.  A bare Firebase Storage URL is stripped from block text: it is
 never prose, and it carries an access token.
@@ -22,7 +23,7 @@ Public symbols:
 - :class:`IndexRecord` — one embeddable record: identity, context, text, hash, bookkeeping.
 - :func:`normalized_records` — pull-block rows → the records worth indexing.
 - :func:`attachment_records` — pull-block rows + cached attachment text → one record per chunk.
-- :func:`indexable_attachment_embeds` — the PDFs and SVGs whose text the index would hold.
+- :func:`indexable_attachment_embeds` — the PDFs and images whose text the index would hold.
 - :data:`PDF_CHUNK_MAX_CHARS` / :data:`PDF_CHUNK_OVERLAP_CHARS` — the PDF chunking sizes.
 - :data:`SKIPPED_PAGE_PREFIXES` — page-title prefixes excluded from the index (with their blocks).
 - :data:`REF_PREVIEW_MAX_CHARS` — length cap on a resolved block reference's inserted text.
@@ -110,7 +111,7 @@ class RecordKind(enum.StrEnum):
 
 
 class PdfLocator(BaseModel):
-    """Where an attachment record sits — a PDF chunk, or (``media`` SVG) an image's text.
+    """Where an attachment record sits — a PDF chunk, or (``media`` SVG or RASTER) an image's text.
 
     Attributes:
         key: The first characters of the attachment URL's cache key
@@ -120,6 +121,7 @@ class PdfLocator(BaseModel):
         chunk: The chunk's 1-based position within its page.
         name: The name the attachment was uploaded under, when known.
         media: What kind of attachment it is.
+        caption: For a raster image, what a vision model says it shows, when it has said.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -129,6 +131,7 @@ class PdfLocator(BaseModel):
     chunk: int
     name: str | None = None
     media: Media = Media.PDF
+    caption: str | None = None
 
 
 class IndexRecord(BaseModel):
@@ -599,7 +602,7 @@ def _indexable_page_dbids(rows: Sequence[Mapping[str, object]], include_daily_no
 
 @validate_call
 def indexable_attachment_embeds(rows: Sequence[dict[str, object]], include_daily_notes: bool = True) -> list[PdfEmbed]:
-    """The PDF and SVG attachments of blocks on indexable pages — those whose text the index would hold.
+    """The PDF and image attachments of blocks on indexable pages — those whose text the index would hold.
 
     A refresh fetches only these, so a ``--no-daily-notes`` index never spends its fetch
     budget on attachments it would not index.
@@ -637,8 +640,13 @@ def attachment_records(
     record carries the host block's uid, so a hit is one ``((uid))`` away from the
     attachment in its live context; its breadcrumb is the block's context path, its own
     text, and the attachment's upload name, and that context leads its embed input ahead
-    of the chunk.  An attachment without a cached entry, or whose entry failed or found no
-    text, yields nothing.
+    of the chunk.
+
+    A captioned raster image's caption follows that context in every one of its records'
+    embed input, ahead of the chunk, and is carried in :attr:`PdfLocator.caption`; the
+    record's text stays the image's own words.  A captioned image whose OCR found no text
+    still yields one record, with empty text.  Any other attachment without a cached
+    entry, or whose entry failed or found no text, yields nothing.
 
     Args:
         rows: Pull-block rows, one per entity, as returned by the full-graph fetch.
@@ -680,18 +688,23 @@ def attachment_records(
             seen.add((uid, embed.url))
             key: str = url_key(embed.url)
             entry: PdfText | None = pdf_texts.get(key)
-            if entry is None or entry.status is not PdfStatus.OK:
+            if entry is None:
+                continue
+            caption: str | None = entry.caption if entry.media is Media.RASTER else None
+            if entry.status is not PdfStatus.OK and not (caption and entry.status is PdfStatus.NO_TEXT):
                 continue
             label: str = _MEDIA_LABELS[entry.media]
             pdf_context: str = (
                 f'{context} › {label} "{entry.upload_name}"' if entry.upload_name else f"{context} › {label}"
             )
-            for page_number, page_text in enumerate(entry.page_texts, start=1):
-                if not page_text:
+            for page_number, page_text in enumerate(entry.page_texts or ("",), start=1):
+                if not page_text and not caption:
                     continue
                 lead: str = f"{pdf_context} p. {page_number}" if entry.media is Media.PDF else pdf_context
-                for chunk_number, chunk in enumerate(_chunked(page_text), start=1):
-                    embed_input: str = _embed_input(f"{lead} › {chunk}", (), (), "")
+                if caption:
+                    lead = f"{lead} › {caption}"
+                for chunk_number, chunk in enumerate(_chunked(page_text) if page_text else [""], start=1):
+                    embed_input: str = _embed_input(f"{lead} › {chunk}" if chunk else lead, (), (), "")
                     records.append(
                         IndexRecord(
                             uid=uid,
@@ -711,6 +724,7 @@ def attachment_records(
                                 chunk=chunk_number,
                                 name=entry.upload_name,
                                 media=entry.media,
+                                caption=caption,
                             ),
                         )
                     )

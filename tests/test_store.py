@@ -9,6 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from roam_semantic_search.normalize import IndexRecord, PdfLocator, RecordKind
+from roam_semantic_search.pdf_text import Media
 from roam_semantic_search.store import (
     SCHEMA_VERSION,
     StoreMeta,
@@ -301,11 +302,73 @@ class TestUpgradeStore:
         upgrade_store(db_path)
         assert upgrade_store(db_path) is False
 
+    def test_v3_store_gains_an_empty_caption_column_keeping_embeddings(self, tmp_path: Path) -> None:
+        db_path: Final[Path] = tmp_path / "test.db"
+        _, embeddings = _built_store(db_path)
+        connection: Final[sqlite3.Connection] = sqlite3.connect(db_path)
+        with connection:  # as schema v3 wrote it: v4's layout without its last column
+            connection.execute("ALTER TABLE records DROP COLUMN attachment_caption")
+            connection.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+        connection.close()
+        assert upgrade_store(db_path) is True
+        assert read_meta(db_path).schema_version == SCHEMA_VERSION
+        record_ids, matrix = load_embedding_matrix(db_path)
+        assert record_ids == ["uid000001", "uid000002"]
+        assert np.array_equal(matrix, embeddings)
+        assert records_by_id(db_path, ["uid000001"])["uid000001"].attachment_caption is None
+        upsert_records(db_path, [_image_record("A photo of a gray garden shed")], embeddings[:1])
+        assert records_by_id(db_path, [_IMAGE_ID])[_IMAGE_ID].attachment_caption == "A photo of a gray garden shed"
+
     def test_current_store_is_untouched(self, tmp_path: Path) -> None:
         db_path: Final[Path] = tmp_path / "test.db"
         _built_store(db_path)
         assert upgrade_store(db_path) is False
         assert load_embedding_matrix(db_path)[0] == ["uid000001", "uid000002"]
+
+
+_IMAGE_ID: Final[str] = "blk000001/img/abcd1234/1.1"
+
+
+def _image_record(caption: str | None, text: str = "") -> IndexRecord:
+    """An image record as attachment_records makes one: caption in its locator, the image's words as text."""
+    return IndexRecord(
+        uid="blk000001",
+        page_title="Garden",
+        breadcrumb='Garden › Image "IMG_2041.jpeg"',
+        text=text,
+        concepts=(),
+        tags=(),
+        descendant_text="",
+        embed_input=f'Garden › Image "IMG_2041.jpeg" › {caption}',
+        content_hash="1" * 64,
+        edited_at=1000,
+        is_page=False,
+        pdf=PdfLocator(key="abcd1234", page=1, chunk=1, name="IMG_2041.jpeg", media=Media.RASTER, caption=caption),
+    )
+
+
+class TestImageCaptions:
+    def test_a_caption_is_stored_apart_from_the_image_text(self, tmp_path: Path) -> None:
+        db_path: Final[Path] = tmp_path / "test.db"
+        _, embeddings = _built_store(db_path)
+        upsert_records(db_path, [_image_record("A photo of a gray garden shed", "Shed paint")], embeddings[:1])
+        stored = records_by_id(db_path, [_IMAGE_ID])[_IMAGE_ID]
+        assert (stored.kind, stored.text, stored.attachment_caption) == (
+            RecordKind.IMAGE,
+            "Shed paint",
+            "A photo of a gray garden shed",
+        )
+
+    def test_keyword_ranking_sees_the_caption(self, tmp_path: Path) -> None:
+        db_path: Final[Path] = tmp_path / "test.db"
+        _, embeddings = _built_store(db_path)
+        upsert_records(db_path, [_image_record("A photo of a gray garden shed")], embeddings[:1])
+        assert keyword_ranked_ids(db_path, "shed", 10) == [_IMAGE_ID]
+
+    def test_records_without_a_caption_store_none(self, tmp_path: Path) -> None:
+        db_path: Final[Path] = tmp_path / "test.db"
+        _built_store(db_path)
+        assert records_by_id(db_path, ["uid000001"])["uid000001"].attachment_caption is None
 
 
 class TestStoreFileMode:

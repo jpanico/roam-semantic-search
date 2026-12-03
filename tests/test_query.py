@@ -113,3 +113,31 @@ class TestImageHits:
         hit: Final[SearchHit] = search_store(db_path, "layout", k=5)[0]
         assert (hit.kind, hit.uid, hit.attachment_name) == (RecordKind.IMAGE, "uid000003", "layout.svg")
         assert (hit.attachment_page, hit.pdf_name, hit.pdf_page) == (None, None, None)
+
+    def test_a_captioned_image_hit_carries_its_caption_apart_from_its_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def embed_query(query_text: str, model: str, base_url: str) -> Sequence[float]:
+            return [1.0, 0.0, 0.0]
+
+        monkeypatch.setattr(query, "embed_query", embed_query)
+        locator: Final[PdfLocator] = PdfLocator(
+            key="abcd1234",
+            page=1,
+            chunk=1,
+            name="IMG_2041.jpeg",
+            media=Media.RASTER,
+            caption="A photo of a gray garden shed with a red door.",
+        )
+        meta: Final[StoreMeta] = StoreMeta(
+            graph_name="G", embed_model="m", dimension=3, built_at="2026-12-02T00:00:00+00:00", record_count=1
+        )
+        db_path: Final[Path] = tmp_path / "test.db"
+        write_store(db_path, [_record("uid000004", "", locator)], np.asarray([[1.0, 0.0, 0.0]], dtype=np.float32), meta)
+        hit: Final[SearchHit] = search_store(db_path, "red shed door", k=5)[0]
+        assert (hit.kind, hit.text, hit.attachment_caption) == (
+            RecordKind.IMAGE,
+            "",
+            "A photo of a gray garden shed with a red door.",
+        )
+        assert hit.keyword_rank == 1  # the caption's words reach keyword ranking

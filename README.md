@@ -5,7 +5,8 @@ fetch clear-text content through the Roam Local API, embed it with a locally hos
 model, store vectors in a single SQLite file, and answer meaning-based queries from
 a CLI or an MCP server. **Nothing about the graph's content ever leaves the
 machine** — that constraint is the project's founding requirement, and it is
-enforced in code: the embedding client refuses any non-loopback server URL.
+enforced in code: the embedding and image-captioning clients refuse any non-loopback
+server URL.
 
 ```
 Roam Desktop ──(Local API, localhost HTTP)──► fetch ──► normalize ──► embed ──► store
@@ -49,6 +50,13 @@ Full design, phase results, and decision log: [docs/design-plan.md](docs/design-
   HEIC, AVIF, TIFF) is read by on-device OCR, and its text kept only when Vision is
   confident and at least half its words are real words: most photos carry none, and
   Vision reads confident nonsense into textures. Kept text becomes an `image` record.
+- **Image captions** — a local vision model (qwen3-vl 8B, through Ollama) also writes
+  a one- or two-sentence description of each raster image: what it shows, the kind of
+  image, and what any drawn box or arrow marks. The caption leads the image record's
+  embed input and is searchable by keyword, so a photo with no text is findable by
+  its subject. It travels with the hit in its own field, apart from the image's own
+  words. On hippo, captions raised the share of images found by a search for them from
+  6 of 20 to 13 of 20 (design plan, Phase 7a).
 - **Embed** — a local [Ollama](https://ollama.com) server running
   `nomic-embed-text` (768-dim), with the model's `search_document:` /
   `search_query:` retrieval prefixes. Loopback-only, enforced.
@@ -72,12 +80,15 @@ Full design, phase results, and decision log: [docs/design-plan.md](docs/design-
 - **Roam Desktop** running locally with the Local API enabled, and each graph you
   want to index **connected** (Roam records the connection; see *Graphs* below)
 - **Ollama** with the embedding model pulled: `ollama pull nomic-embed-text`
-  (`brew services start ollama` keeps it running at login)
+  (`brew services start ollama` keeps it running at login), and for image captions the
+  vision model: `ollama pull qwen3-vl:8b` (6.2 GB). Without it, runs go on without
+  captions.
 - **Python ≥ 3.14** and a sibling checkout of
   [guffin](https://github.com/jpanico/guffin) (the Local API transport layer)
-- **macOS**, for OCR of scanned PDFs only: Apple's on-device Vision framework, reached
-  through `pyobjc-framework-Vision` (installed with the package on macOS). Elsewhere PDFs
-  are indexed from their text layers alone.
+- **macOS**, for OCR and image captions only: Apple's on-device Vision framework reads
+  text, and ImageIO converts images to JPEG for the captioning model, reached through
+  `pyobjc-framework-Vision` and `pyobjc-framework-Quartz` (installed with the package on
+  macOS). Elsewhere PDFs are indexed from their text layers alone.
 
 ## Install
 
@@ -154,9 +165,9 @@ does not know about.
 ### PDF and image attachments: `extract-pdfs`
 
 SVG and raster image uploads go through the same path as PDFs — fetched, cached, and
-indexed alongside them. An SVG's text is read straight from its XML; a raster image's is
-read by OCR, so a raster image is fetched only by a run with OCR on (the CLI's default),
-never by the MCP server's refreshes.
+indexed alongside them. An SVG's text is read straight from its XML. A raster image's is
+read by OCR, and the image is also captioned, so a raster image is fetched only by a run
+with OCR or captions on (the CLI's default for both), never by the MCP server's refreshes.
 
 `build` and `refresh` index attached PDFs (`--no-pdfs` leaves them out): each first
 fetches the PDFs its text cache lacks, within a budget, then indexes the cached text.
@@ -184,6 +195,20 @@ read by macOS Vision, on-device — nothing leaves the machine, and no image is 
 disk. It costs about a second a page, so it is a CLI matter: `build`, `refresh`, and
 `extract-pdfs` OCR by default (`--no-ocr` to skip), refetching cached PDFs whose blank pages
 no OCR has read yet, while the MCP server's refreshes never OCR.
+
+**Raster images are captioned.** `build`, `refresh`, and `extract-pdfs` send each raster
+image without a current caption to a vision model on the local Ollama server
+(`--caption-model`, default `qwen3-vl:8b`), as a JPEG made in memory with its longest side
+at most 1,536 px. Nothing is written to disk, and the client refuses a non-loopback
+server. A caption takes 6–15 s an image, so captioning is CLI-only, like OCR:
+`--no-captions` skips it, and the MCP server's refreshes never caption. An image cached
+before captions existed is fetched once more for its caption; one fetch serves both OCR
+and caption, and each keeps what the cache already has for the other. A reply that is
+empty or refuses ("I'm sorry, I can't…") is never indexed as a description; it is
+recorded as `declined` and not asked again. A caption with no answer (Ollama down, an
+HTTP error, or 120 s without a reply) is retried by the next run, and three in a row stop
+captioning for the rest of the run. Where Ollama is not running or the model is not
+pulled, a run says so and goes on without captions.
 
 **Why the byte budget.** Every PDF passes through Roam Desktop as one base64 string, and on
 2026-11-13 an unbudgeted first run crashed Roam Desktop after ~1.3 GB (about 1,250 PDFs).
@@ -264,7 +289,9 @@ A hit's `kind` is `page`, `block`, `pdf`, or `image`. A `pdf` hit is a passage o
 attached PDF and an `image` hit is text read from an attached image (an SVG's XML, or a
 photo or screenshot by OCR): its `uid` is the block
 that carries the attachment, `attachment_name` names it, and `attachment_page` gives a
-PDF's page (`pdf_name` / `pdf_page` repeat them for PDF hits). Each attachment appears at
+PDF's page (`pdf_name` / `pdf_page` repeat them for PDF hits). An `image` hit's
+`attachment_caption`, when present, is the vision model's description of the image; its
+`text` is then what the image itself says, possibly nothing. Each attachment appears at
 most once, as its best-matching passage.
 
 Every refresh the server runs carries a small PDF budget — 10 PDFs, 50 MB, 15 s, and 250

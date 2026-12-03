@@ -416,3 +416,70 @@ class TestRasterImageRecords:
         ]
         assert records[0].record_id.startswith("blk000001/img/")
         assert [embed.media for embed in indexable_attachment_embeds(rows)] == [Media.RASTER]
+
+
+_SHED_CAPTION: Final[str] = "A photo of a gray garden shed with a red door."
+
+
+def _photo(page_text: str, caption: str | None, status: PdfStatus = PdfStatus.OK) -> PdfText:
+    return PdfText(
+        status=status,
+        extractor_version=1,
+        upload_name="IMG_2041.jpeg",
+        page_texts=(page_text,),
+        extracted_at="2026-12-02T00:00:00+00:00",
+        media=Media.RASTER,
+        caption=caption,
+        caption_version=1 if caption else 0,
+        caption_model="qwen3-vl:8b" if caption else None,
+    )
+
+
+class TestCaptionedImageRecords:
+    def _rows(self) -> list[dict[str, object]]:
+        return [_page_row(1, "page00001", "Garden"), _block_row(2, "blk000001", f"the shed ![]({_JPEG_URL})", 1, [1])]
+
+    def test_the_caption_leads_the_embed_input_and_the_text_stays_the_images_words(self) -> None:
+        records: Final[list[IndexRecord]] = attachment_records(
+            self._rows(), {url_key(_JPEG_URL): _photo("Shed paint receipt total due", _SHED_CAPTION)}
+        )
+        [image] = records
+        assert image.text == "Shed paint receipt total due"
+        assert image.pdf is not None and image.pdf.caption == _SHED_CAPTION
+        assert image.embed_input == (
+            f'Garden › the shed › Image "IMG_2041.jpeg" › {_SHED_CAPTION} › Shed paint receipt total due'
+        )
+        assert image.breadcrumb == 'Garden › the shed › Image "IMG_2041.jpeg"'
+
+    def test_a_captioned_image_without_words_yields_one_record_with_empty_text(self) -> None:
+        records: Final[list[IndexRecord]] = attachment_records(
+            self._rows(), {url_key(_JPEG_URL): _photo("", _SHED_CAPTION, PdfStatus.NO_TEXT)}
+        )
+        [image] = records
+        assert (image.kind, image.text, image.record_id) == (
+            RecordKind.IMAGE,
+            "",
+            f"blk000001/img/{url_key(_JPEG_URL)[:8]}/1.1",
+        )
+        assert image.embed_input == f'Garden › the shed › Image "IMG_2041.jpeg" › {_SHED_CAPTION}'
+
+    def test_an_image_without_words_or_caption_yields_nothing(self) -> None:
+        assert attachment_records(self._rows(), {url_key(_JPEG_URL): _photo("", None, PdfStatus.NO_TEXT)}) == []
+
+    def test_every_chunk_of_a_long_image_text_carries_the_caption(self) -> None:
+        records: Final[list[IndexRecord]] = attachment_records(
+            self._rows(), {url_key(_JPEG_URL): _photo(_words(600), _SHED_CAPTION)}
+        )
+        assert len(records) > 1
+        assert all(record.pdf is not None and record.pdf.caption == _SHED_CAPTION for record in records)
+        assert all(f"› {_SHED_CAPTION} › w" in record.embed_input for record in records)
+
+    def test_a_new_caption_changes_the_content_hash(self) -> None:
+        before: Final[list[IndexRecord]] = attachment_records(
+            self._rows(), {url_key(_JPEG_URL): _photo("Shed paint receipt total due", None)}
+        )
+        after: Final[list[IndexRecord]] = attachment_records(
+            self._rows(), {url_key(_JPEG_URL): _photo("Shed paint receipt total due", _SHED_CAPTION)}
+        )
+        assert [record.record_id for record in before] == [record.record_id for record in after]
+        assert before[0].content_hash != after[0].content_hash

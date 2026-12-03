@@ -15,6 +15,7 @@ dependencies = [
     "numpy",
     "pillow",
     "pydantic>=2",
+    "pyobjc-framework-Quartz>=12; sys_platform == 'darwin'",
     "pyobjc-framework-Vision>=12; sys_platform == 'darwin'",
     "pypdfium2",
     "regex",

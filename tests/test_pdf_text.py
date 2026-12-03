@@ -19,8 +19,10 @@ from guffin.roam.graph_source import DatalogQuery, DatalogRows, GraphSource
 from pydantic import ConfigDict, Field, HttpUrl
 
 from roam_semantic_search import pdf_text
+from roam_semantic_search.caption import CAPTION_VERSION, Caption, CaptionOutcome
 from roam_semantic_search.ocr import OCR_VERSION, ocr_available
 from roam_semantic_search.pdf_text import (
+    CONSECUTIVE_CAPTION_FAILURE_LIMIT,
     CONSECUTIVE_FETCH_FAILURE_LIMIT,
     FETCH_TIMEOUT_SECONDS,
     ExtractedText,
@@ -489,9 +491,33 @@ class TestCacheSchemaUpgrade:
             0,
             Media.PDF,
         )
+        assert (entry.caption, entry.caption_version, entry.caption_model) == (None, 0, None)
         check: Final[sqlite3.Connection] = sqlite3.connect(cache)
-        assert check.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "3"
+        assert check.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "4"
         check.close()
+
+    def test_a_v3_cache_gains_empty_caption_columns(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        connection: Final[sqlite3.Connection] = sqlite3.connect(cache)
+        with connection:
+            connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            connection.execute(
+                "CREATE TABLE pdf_texts (url_key TEXT PRIMARY KEY, status TEXT NOT NULL,"
+                " extractor_version INTEGER NOT NULL, upload_name TEXT, byte_count INTEGER,"
+                " page_texts TEXT NOT NULL, error TEXT, extracted_at TEXT NOT NULL,"
+                " ocr_version INTEGER NOT NULL DEFAULT 0, ocr_page_count INTEGER NOT NULL DEFAULT 0,"
+                " media TEXT NOT NULL DEFAULT 'pdf')"
+            )
+            connection.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+            connection.execute(
+                "INSERT INTO pdf_texts VALUES"
+                " (?, 'ok', 1, 'IMG_1.jpeg', 10, '[\"Paint receipt total due\"]', NULL, '2026-11-14', 1, 1, 'raster')",
+                (url_key(url("IMG_1.jpeg")),),
+            )
+        connection.close()
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("IMG_1.jpeg"))]
+        assert (entry.media, entry.page_texts, entry.ocr_version) == (Media.RASTER, ("Paint receipt total due",), 1)
+        assert (entry.caption, entry.caption_version, entry.caption_model) == (None, 0, None)
 
 
 _DIAGRAM_SVG: Final[bytes] = b"""<?xml version="1.0" encoding="UTF-8"?>
@@ -670,3 +696,216 @@ class TestRasterExtraction:
         newer: Final[FakeSource] = FakeSource(files=files)
         extract_pdf_texts(cache, embed, newer, ocr=True)
         assert newer.fetched == [photo]
+
+
+_SHED_CAPTION: Final[str] = "A photo of a gray garden shed with a red door beside a raised vegetable bed."
+
+
+class FakeCaptioner:
+    """A captioner that answers from memory, recording each image it is asked about."""
+
+    def __init__(
+        self,
+        answer: Caption = Caption(CaptionOutcome.CAPTIONED, text=_SHED_CAPTION),
+        available: bool = True,
+    ) -> None:
+        self.answer = answer
+        self.is_available = available
+        self.asked: list[bytes] = []
+
+    @property
+    def model(self) -> str:
+        return "fake-vl:1b"
+
+    def available(self) -> bool:
+        return self.is_available
+
+    def __call__(self, image: bytes) -> Caption:
+        self.asked.append(image)
+        return self.answer
+
+
+def raster(*names: str) -> list[PdfEmbed]:
+    return [
+        PdfEmbed(host_uid=f"host{index:05d}", url=url(name), media=Media.RASTER) for index, name in enumerate(names)
+    ]
+
+
+def image_files(*names: str) -> dict[str, bytes]:
+    return {url(name): f"bytes of {name}".encode() for name in names}
+
+
+class TestCaptions:
+    def test_a_captioning_run_fetches_and_captions_an_image_without_ocr(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        captioner: Final[FakeCaptioner] = FakeCaptioner()
+        source: Final[FakeSource] = FakeSource(files=image_files("shed.jpeg"))
+        summary: Final[ExtractionSummary] = extract_pdf_texts(cache, raster("shed.jpeg"), source, captioner=captioner)
+        assert (source.fetched, captioner.asked) == ([url("shed.jpeg")], [b"bytes of shed.jpeg"])
+        assert summary.captions == {CaptionOutcome.CAPTIONED: 1}
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("shed.jpeg"))]
+        assert (entry.caption, entry.caption_version, entry.caption_model) == (
+            _SHED_CAPTION,
+            CAPTION_VERSION,
+            "fake-vl:1b",
+        )
+        assert (entry.status, entry.page_texts, entry.ocr_version) == (PdfStatus.NO_TEXT, ("",), 0)
+
+        again: Final[FakeSource] = FakeSource(files=image_files("shed.jpeg"))
+        extract_pdf_texts(cache, raster("shed.jpeg"), again, captioner=FakeCaptioner())
+        assert again.fetched == []
+
+    def test_an_ocr_run_reads_and_captions_from_one_fetch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        stub_image_ocr(monkeypatch, "Shed paint receipt total due")
+        source: Final[FakeSource] = FakeSource(files=image_files("receipt.jpeg"))
+        extract_pdf_texts(cache, raster("receipt.jpeg"), source, ocr=True, captioner=FakeCaptioner())
+        assert source.fetched == [url("receipt.jpeg")]
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("receipt.jpeg"))]
+        assert (entry.status, entry.page_texts, entry.caption) == (
+            PdfStatus.OK,
+            ("Shed paint receipt total due",),
+            _SHED_CAPTION,
+        )
+
+    def test_an_image_read_before_is_fetched_once_for_its_caption_keeping_its_text(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        stub_image_ocr(monkeypatch, "Shed paint receipt total due")
+        extract_pdf_texts(cache, raster("receipt.jpeg"), FakeSource(files=image_files("receipt.jpeg")), ocr=True)
+        captioning: Final[FakeSource] = FakeSource(files=image_files("receipt.jpeg"))
+        extract_pdf_texts(cache, raster("receipt.jpeg"), captioning, captioner=FakeCaptioner())
+        assert captioning.fetched == [url("receipt.jpeg")]
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("receipt.jpeg"))]
+        assert (entry.status, entry.page_texts, entry.ocr_version, entry.ocr_page_count) == (
+            PdfStatus.OK,
+            ("Shed paint receipt total due",),
+            OCR_VERSION,
+            1,
+        )
+        assert entry.caption == _SHED_CAPTION
+
+    def test_newer_ocr_keeps_the_caption_without_asking_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        stub_image_ocr(monkeypatch, "")
+        extract_pdf_texts(
+            cache, raster("shed.jpeg"), FakeSource(files=image_files("shed.jpeg")), ocr=True, captioner=FakeCaptioner()
+        )
+        monkeypatch.setattr(pdf_text, "OCR_VERSION", OCR_VERSION + 1)
+        captioner: Final[FakeCaptioner] = FakeCaptioner()
+        rereading: Final[FakeSource] = FakeSource(files=image_files("shed.jpeg"))
+        extract_pdf_texts(cache, raster("shed.jpeg"), rereading, ocr=True, captioner=captioner)
+        assert (rereading.fetched, captioner.asked) == ([url("shed.jpeg")], [])
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("shed.jpeg"))]
+        assert (entry.ocr_version, entry.caption, entry.caption_version) == (
+            OCR_VERSION + 1,
+            _SHED_CAPTION,
+            CAPTION_VERSION,
+        )
+
+    def test_a_newer_captioning_captions_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        extract_pdf_texts(
+            cache, raster("shed.jpeg"), FakeSource(files=image_files("shed.jpeg")), captioner=FakeCaptioner()
+        )
+        monkeypatch.setattr(pdf_text, "CAPTION_VERSION", CAPTION_VERSION + 1)
+        newer: Final[FakeSource] = FakeSource(files=image_files("shed.jpeg"))
+        extract_pdf_texts(cache, raster("shed.jpeg"), newer, captioner=FakeCaptioner())
+        assert newer.fetched == [url("shed.jpeg")]
+        assert cached_pdf_texts(cache)[url_key(url("shed.jpeg"))].caption_version == CAPTION_VERSION + 1
+
+    def test_a_declined_image_is_recorded_and_not_asked_again(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        declining: Final[FakeCaptioner] = FakeCaptioner(Caption(CaptionOutcome.DECLINED, error="refusal: I'm sorry"))
+        summary: Final[ExtractionSummary] = extract_pdf_texts(
+            cache, raster("skeleton.png"), FakeSource(files=image_files("skeleton.png")), captioner=declining
+        )
+        assert summary.captions == {CaptionOutcome.DECLINED: 1}
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("skeleton.png"))]
+        assert (entry.caption, entry.caption_version, entry.caption_model) == (None, CAPTION_VERSION, "fake-vl:1b")
+        again: Final[FakeSource] = FakeSource(files=image_files("skeleton.png"))
+        extract_pdf_texts(cache, raster("skeleton.png"), again, captioner=FakeCaptioner())
+        assert again.fetched == []
+
+    def test_a_failed_caption_keeps_the_text_and_is_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        stub_image_ocr(monkeypatch, "Shed paint receipt total due")
+        failing: Final[FakeCaptioner] = FakeCaptioner(Caption(CaptionOutcome.FAILED, error="ConnectionError"))
+        summary: Final[ExtractionSummary] = extract_pdf_texts(
+            cache, raster("receipt.jpeg"), FakeSource(files=image_files("receipt.jpeg")), ocr=True, captioner=failing
+        )
+        assert summary.captions == {CaptionOutcome.FAILED: 1}
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("receipt.jpeg"))]
+        assert (entry.status, entry.caption, entry.caption_version) == (PdfStatus.OK, None, 0)
+        retry: Final[FakeSource] = FakeSource(files=image_files("receipt.jpeg"))
+        extract_pdf_texts(cache, raster("receipt.jpeg"), retry, ocr=True, captioner=FakeCaptioner())
+        assert retry.fetched == [url("receipt.jpeg")]
+        assert cached_pdf_texts(cache)[url_key(url("receipt.jpeg"))].caption == _SHED_CAPTION
+
+    def test_a_failed_recaption_keeps_the_older_caption(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        extract_pdf_texts(
+            cache, raster("shed.jpeg"), FakeSource(files=image_files("shed.jpeg")), captioner=FakeCaptioner()
+        )
+        monkeypatch.setattr(pdf_text, "CAPTION_VERSION", CAPTION_VERSION + 1)
+        extract_pdf_texts(
+            cache,
+            raster("shed.jpeg"),
+            FakeSource(files=image_files("shed.jpeg")),
+            captioner=FakeCaptioner(Caption(CaptionOutcome.FAILED, error="ReadTimeout")),
+        )
+        entry: Final[PdfText] = cached_pdf_texts(cache)[url_key(url("shed.jpeg"))]
+        assert (entry.caption, entry.caption_version) == (_SHED_CAPTION, CAPTION_VERSION)
+
+    def test_failures_in_a_row_stop_captioning_for_the_run(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        names: Final[list[str]] = [f"photo{index}.jpeg" for index in range(CONSECUTIVE_CAPTION_FAILURE_LIMIT + 2)]
+        failing: Final[FakeCaptioner] = FakeCaptioner(Caption(CaptionOutcome.FAILED, error="ConnectionError"))
+        source: Final[FakeSource] = FakeSource(files=image_files(*names))
+        summary: Final[ExtractionSummary] = extract_pdf_texts(cache, raster(*names), source, captioner=failing)
+        assert len(failing.asked) == CONSECUTIVE_CAPTION_FAILURE_LIMIT
+        assert source.fetched == [url(name) for name in names[:CONSECUTIVE_CAPTION_FAILURE_LIMIT]]
+        assert summary.pending_count == 2
+
+    def test_a_success_resets_the_failure_run(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        names: Final[list[str]] = [f"photo{index}.jpeg" for index in range(2 * CONSECUTIVE_CAPTION_FAILURE_LIMIT)]
+
+        class Flaky(FakeCaptioner):
+            def __call__(self, image: bytes) -> Caption:
+                self.asked.append(image)
+                if len(self.asked) % CONSECUTIVE_CAPTION_FAILURE_LIMIT == 0:
+                    return Caption(CaptionOutcome.CAPTIONED, text=_SHED_CAPTION)
+                return Caption(CaptionOutcome.FAILED, error="ReadTimeout")
+
+        flaky: Final[Flaky] = Flaky()
+        extract_pdf_texts(cache, raster(*names), FakeSource(files=image_files(*names)), captioner=flaky)
+        assert len(flaky.asked) == len(names)
+
+    def test_an_unavailable_captioner_fetches_nothing_for_captions(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        captioner: Final[FakeCaptioner] = FakeCaptioner(available=False)
+        source: Final[FakeSource] = FakeSource(files=image_files("shed.jpeg"))
+        summary: Final[ExtractionSummary] = extract_pdf_texts(cache, raster("shed.jpeg"), source, captioner=captioner)
+        assert (source.fetched, captioner.asked, summary.pending_count) == ([], [], 0)
+
+    def test_pdfs_and_svgs_are_never_captioned(self, tmp_path: Path) -> None:
+        cache: Final[Path] = tmp_path / "test.pdf-text.db"
+        svg: Final[str] = url("layout.svg")
+        files: Final[dict[str, bytes]] = {url("shed.pdf"): pdf_bytes([_LINE_ONE]), svg: _DIAGRAM_SVG}
+        captioner: Final[FakeCaptioner] = FakeCaptioner()
+        extract_pdf_texts(
+            cache,
+            [*embeds(url("shed.pdf")), PdfEmbed(host_uid="aaaaaaaaa", url=svg, media=Media.SVG)],
+            FakeSource(files=files),
+            captioner=captioner,
+        )
+        assert captioner.asked == []
+        assert {entry.caption_version for entry in cached_pdf_texts(cache).values()} == {0}

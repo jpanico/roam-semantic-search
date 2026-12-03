@@ -11,6 +11,7 @@ Public symbols:
 - :data:`DEFAULT_OLLAMA_URL` — the default (loopback) Ollama base URL.
 - :data:`DOCUMENT_PREFIX` / :data:`QUERY_PREFIX` — retrieval task prefixes.
 - :data:`EMBED_BATCH_SIZE` — texts per embedding request.
+- :func:`verified_loopback_url` — an Ollama base URL, refused unless it is on loopback.
 - :func:`embed_texts` — embed a sequence of documents, batched.
 - :func:`embed_query` — embed one query string.
 """
@@ -49,8 +50,11 @@ _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", ":
 _REQUEST_TIMEOUT_SECONDS: Final[int] = 300
 
 
-def _verified_loopback_url(base_url: str) -> str:
+def verified_loopback_url(base_url: str) -> str:
     """Return *base_url* unchanged, raising if its host is not a loopback interface.
+
+    The embedding client and the image captioner (:mod:`roam_semantic_search.caption`)
+    both send graph content to Ollama, so both check here.
 
     Args:
         base_url: The Ollama base URL to verify.
@@ -63,7 +67,7 @@ def _verified_loopback_url(base_url: str) -> str:
     """
     host: Final[str | None] = urlparse(base_url).hostname
     if host not in _LOOPBACK_HOSTS:
-        raise ValueError(f"embedding server must be local (loopback), got host {host!r} in {base_url!r}")
+        raise ValueError(f"Ollama server must be local (loopback), got host {host!r} in {base_url!r}")
     return base_url
 
 
@@ -123,7 +127,7 @@ def embed_texts(
         ValueError: If *base_url* is not a loopback URL.
         requests.exceptions.HTTPError: If the server answers a non-200 status.
     """
-    verified_url: Final[str] = _verified_loopback_url(base_url)
+    verified_url: Final[str] = verified_loopback_url(base_url)
     prefixed: Final[list[str]] = [f"{prefix}{text}" for text in texts]
     vectors: Final[list[list[float]]] = []
     for start in range(0, len(prefixed), batch_size):
@@ -153,5 +157,5 @@ def embed_query(
         ValueError: If *base_url* is not a loopback URL.
         requests.exceptions.HTTPError: If the server answers a non-200 status.
     """
-    verified_url: Final[str] = _verified_loopback_url(base_url)
+    verified_url: Final[str] = verified_loopback_url(base_url)
     return _embedded_batch([f"{QUERY_PREFIX}{query_text}"], model, verified_url)[0]

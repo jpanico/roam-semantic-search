@@ -4,8 +4,10 @@ SVGs (Phase 6a) and raster images (6c) share the PDF pipeline end to end — dis
 decrypting fetch, the budget, and the cache — and differ only in extraction, each kept as
 a one-page document.  An SVG's words are in its XML (:func:`extracted_svg_text`), so it
 needs no OCR.  A raster image's are not (:func:`extracted_raster_text`): it is read by
-on-device OCR, so it is fetched only by a run with OCR on, and the OCR keeps only
-confident, word-like text, since most photos carry none.
+on-device OCR, and the OCR keeps only confident, word-like text, since most photos
+carry none.  A raster image can also be captioned (Phase 7): a local vision model
+describes what it shows (:mod:`roam_semantic_search.caption`), and the caption is cached
+beside the OCR text.  A raster image is fetched only by a run that OCRs or captions it.
 The module and its cache file keep their PDF-era names.
 
 A PDF sits in a block as ``{{pdf: <url>}}`` or ``{{[[pdf]]: <url>}}``; the full-graph pull
@@ -19,6 +21,12 @@ A page without a text layer — a scan — can be read by on-device OCR
 (:mod:`roam_semantic_search.ocr`).  OCR is opt-in per run, since it costs about a second a
 page: a run with ``ocr=True`` fills such pages, and a cached PDF with blank pages that no
 current OCR has read (:data:`~roam_semantic_search.ocr.OCR_VERSION`) is fetched again for it.
+
+A caption is opt-in per run too, at several seconds an image: a run given a captioner
+captions every raster image the cache has no current caption for
+(:data:`~roam_semantic_search.caption.CAPTION_VERSION`), fetching it again if need be.
+One fetch serves both: an image fetched for one of OCR and caption keeps what the cache
+already holds for the other.
 
 The cache is its own SQLite file beside the index store, because ``build`` deletes and
 recreates the store and a rebuild must not refetch every PDF.  It holds decrypted text, so it
@@ -34,6 +42,7 @@ Public symbols:
 - :class:`ExtractedText` — what extracting one PDF found: status, page texts, OCR'd pages.
 - :class:`PdfFetchBudget` — how much one run may fetch: PDFs, bytes, seconds.
 - :class:`ExtractionSummary` — what an extraction run did, by count.
+- :data:`CONSECUTIVE_CAPTION_FAILURE_LIMIT` — failed captions in a row that end a run's captioning.
 - :data:`EXTRACTOR_VERSION` — the extraction logic's version; a bump re-extracts.
 - :data:`NO_TEXT_PAGE_MIN_CHARS` — the non-whitespace chars a page needs to count as text.
 - :data:`CONSECUTIVE_FETCH_FAILURE_LIMIT` — failed fetches in a row that abort a run.
@@ -76,6 +85,7 @@ from guffin.roam.graph_source import GraphSource
 from guffin.roam.markdown import FIREBASE_STORAGE_URL_RE, PDF_EMBED_RE
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, validate_call
 
+from roam_semantic_search.caption import CAPTION_VERSION, Caption, Captioner, CaptionOutcome
 from roam_semantic_search.ocr import OCR_VERSION, ocr_available, readable_image_text, recognized_page_text
 
 logger = logging.getLogger(__name__)
@@ -97,7 +107,12 @@ Roam holds a ``file.get`` it cannot finish for an hour before answering "Respons
 (design plan, 6c), so 120 s leaves room without letting one stuck asset stall a run.
 """
 
-_CACHE_SCHEMA_VERSION: Final[int] = 3
+CONSECUTIVE_CAPTION_FAILURE_LIMIT: Final[int] = 3
+"""Captions failed in a row (no answer, not a refusal) after which a run stops captioning.
+
+Ollama is down or stuck, not the images, so no further image is fetched for its caption alone."""
+
+_CACHE_SCHEMA_VERSION: Final[int] = 4
 _CACHE_FILE_MODE: Final[int] = 0o600
 _PROGRESS_INTERVAL: Final[int] = 25
 _ERROR_MAX_CHARS: Final[int] = 300
@@ -117,7 +132,10 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         extracted_at TEXT NOT NULL,
         ocr_version INTEGER NOT NULL DEFAULT 0,
         ocr_page_count INTEGER NOT NULL DEFAULT 0,
-        media TEXT NOT NULL DEFAULT 'pdf'
+        media TEXT NOT NULL DEFAULT 'pdf',
+        caption TEXT,
+        caption_version INTEGER NOT NULL DEFAULT 0,
+        caption_model TEXT
     )
     """,
 )
@@ -131,6 +149,13 @@ _V1_TO_V2_STATEMENTS: Final[tuple[str, ...]] = (
 _V2_TO_V3_STATEMENTS: Final[tuple[str, ...]] = (
     "ALTER TABLE pdf_texts ADD COLUMN media TEXT NOT NULL DEFAULT 'pdf'",
     "UPDATE meta SET value = '3' WHERE key = 'schema_version'",
+)
+
+_V3_TO_V4_STATEMENTS: Final[tuple[str, ...]] = (
+    "ALTER TABLE pdf_texts ADD COLUMN caption TEXT",
+    "ALTER TABLE pdf_texts ADD COLUMN caption_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE pdf_texts ADD COLUMN caption_model TEXT",
+    "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
 )
 
 _SVG_TEXT_TAGS: Final[frozenset[str]] = frozenset({"title", "desc", "text", "foreignObject"})
@@ -161,7 +186,7 @@ class Media(enum.StrEnum):
     PDF = "pdf"
     SVG = "svg"
     RASTER = "raster"
-    """A raster image — PNG, JPEG, WebP, GIF, HEIC, AVIF, or TIFF — read by OCR."""
+    """A raster image — PNG, JPEG, WebP, GIF, HEIC, AVIF, or TIFF — read by OCR and captioned."""
 
 
 class PdfEmbed(BaseModel):
@@ -215,6 +240,11 @@ class PdfText(BaseModel):
             blank pages, or ``0`` when no OCR has.
         ocr_page_count: How many of ``page_texts`` came from OCR.
         media: What kind of attachment the entry is (an SVG has one page).
+        caption: For a raster image, what a vision model says it shows; ``None`` when it has
+            not been captioned or the model declined.
+        caption_version: The :data:`~roam_semantic_search.caption.CAPTION_VERSION` that
+            captioned the image — declining included — or ``0`` when none has.
+        caption_model: The model that wrote (or declined) the caption.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -229,6 +259,9 @@ class PdfText(BaseModel):
     ocr_version: int = 0
     ocr_page_count: int = 0
     media: Media = Media.PDF
+    caption: str | None = None
+    caption_version: int = 0
+    caption_model: str | None = None
 
 
 class ExtractedText(NamedTuple):
@@ -300,7 +333,9 @@ class ExtractionSummary(BaseModel):
         outcomes: This run's extractions by resulting status.
         fetched_bytes: Decrypted bytes this run fetched.
         ocr_page_count: Pages this run read by OCR.
-        pending_count: PDFs still needing extraction after the run (the budget held them back).
+        pending_count: PDFs still needing extraction after the run (the budget held them back,
+            or captioning stopped for the images due only for a caption).
+        captions: This run's caption attempts by outcome.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -311,6 +346,7 @@ class ExtractionSummary(BaseModel):
     fetched_bytes: int = 0
     ocr_page_count: int = 0
     pending_count: int
+    captions: dict[CaptionOutcome, int] = {}
 
     @property
     def extracted_count(self) -> int:
@@ -535,6 +571,9 @@ def _connected_cache(cache_path: Path) -> sqlite3.Connection:
         if connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "2":
             for statement in _V2_TO_V3_STATEMENTS:  # v3 only adds the media column; every entry is a PDF
                 connection.execute(statement)
+        if connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "3":
+            for statement in _V3_TO_V4_STATEMENTS:  # v4 only adds the caption columns; nothing is captioned yet
+                connection.execute(statement)
     stored_version: Final[str] = connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
     if stored_version != str(_CACHE_SCHEMA_VERSION):
         connection.close()
@@ -545,12 +584,18 @@ def _connected_cache(cache_path: Path) -> sqlite3.Connection:
     return connection
 
 
+_EntryRow = tuple[
+    str, str, int, str | None, int | None, str, str | None, str, int, int, str, str | None, int, str | None
+]
+"""One ``pdf_texts`` row, in the column order :func:`_read_entries` selects."""
+
+
 def _read_entries(connection: sqlite3.Connection) -> dict[str, PdfText]:
     """Every cached entry by URL key."""
-    rows: Final[list[tuple[str, str, int, str | None, int | None, str, str | None, str, int, int, str]]] = list(
+    rows: Final[list[_EntryRow]] = list(
         connection.execute(
             "SELECT url_key, status, extractor_version, upload_name, byte_count, page_texts, error, extracted_at,"
-            " ocr_version, ocr_page_count, media FROM pdf_texts"
+            " ocr_version, ocr_page_count, media, caption, caption_version, caption_model FROM pdf_texts"
         )
     )
     return {
@@ -565,6 +610,9 @@ def _read_entries(connection: sqlite3.Connection) -> dict[str, PdfText]:
             ocr_version=ocr_version,
             ocr_page_count=ocr_page_count,
             media=Media(media),
+            caption=caption,
+            caption_version=caption_version,
+            caption_model=caption_model,
         )
         for (
             key,
@@ -578,6 +626,9 @@ def _read_entries(connection: sqlite3.Connection) -> dict[str, PdfText]:
             ocr_version,
             ocr_page_count,
             media,
+            caption,
+            caption_version,
+            caption_model,
         ) in rows
     }
 
@@ -586,7 +637,9 @@ def _write_entry(connection: sqlite3.Connection, key: str, entry: PdfText) -> No
     """Insert or replace one cached entry, committed at once so an interrupted run keeps it."""
     with connection:
         connection.execute(
-            "INSERT OR REPLACE INTO pdf_texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO pdf_texts (url_key, status, extractor_version, upload_name, byte_count,"
+            " page_texts, error, extracted_at, ocr_version, ocr_page_count, media, caption, caption_version,"
+            " caption_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 key,
                 entry.status.value,
@@ -599,6 +652,9 @@ def _write_entry(connection: sqlite3.Connection, key: str, entry: PdfText) -> No
                 entry.ocr_version,
                 entry.ocr_page_count,
                 entry.media.value,
+                entry.caption,
+                entry.caption_version,
+                entry.caption_model,
             ),
         )
 
@@ -627,23 +683,32 @@ def _needs_ocr(entry: PdfText) -> bool:
     return entry.media is Media.PDF and "" in entry.page_texts and entry.ocr_version < OCR_VERSION
 
 
-def _needs_extraction(entry: PdfText | None, retry_failed: bool, ocr: bool, media: Media) -> bool:
+def _needs_caption(entry: PdfText | None) -> bool:
+    """Whether a raster image has no caption attempt from the current captioning — declining counts as one."""
+    return entry is None or entry.caption_version < CAPTION_VERSION
+
+
+def _needs_extraction(entry: PdfText | None, retry_failed: bool, ocr: bool, captions: bool, media: Media) -> bool:
     """Whether a URL's cached entry (or its absence) calls for a fetch this run.
 
     An upload never changes, so only a missing entry, a newer extractor, an explicit retry
     of a failure, or — in a run that OCRs — blank pages no current OCR has read bring a URL
-    back; a password-protected PDF never comes back.  A raster image is read only by OCR,
-    so a run without OCR never fetches one, and a run with it refetches one only when the
-    OCR itself is newer.
+    back; a password-protected PDF never comes back.  A raster image is read only by OCR
+    and captioned only by a captioner, so a run doing neither never fetches one; a run
+    doing either refetches one only when that work's own version is newer than the cache's.
     """
     if media is Media.RASTER:
-        if not ocr:
+        if not (ocr or captions):
             return False
         if entry is None:
             return True
         if entry.status in (PdfStatus.FETCH_FAILED, PdfStatus.PARSE_FAILED):
             return retry_failed
-        return entry.extractor_version < EXTRACTOR_VERSION or entry.ocr_version < OCR_VERSION
+        return (
+            entry.extractor_version < EXTRACTOR_VERSION
+            or (ocr and entry.ocr_version < OCR_VERSION)
+            or (captions and _needs_caption(entry))
+        )
     if entry is None:
         return True
     match entry.status:
@@ -673,8 +738,44 @@ def _failed_entry(error: str, media: Media) -> PdfText:
     )
 
 
-def _fetched_entry(source: GraphSource, url: str, ocr: bool, media: Media, timeout: float) -> PdfText:
-    """Fetch one attachment into memory, extract it, and return its cache entry (bytes discarded).
+def _raster_extraction(contents: bytes, ocr: bool, previous: PdfText | None) -> tuple[ExtractedText, int]:
+    """A raster image's text and the OCR version that read it.
+
+    A run that OCRs reads the image now.  One that does not — it fetched the image for a
+    caption — keeps what an earlier run's OCR found, and otherwise records no text with
+    OCR version 0, so a later run with OCR still reads it.
+    """
+    if ocr:
+        return extracted_raster_text(contents), OCR_VERSION
+    if previous is not None and previous.ocr_version > 0 and previous.status in (PdfStatus.OK, PdfStatus.NO_TEXT):
+        return (
+            ExtractedText(previous.status, previous.page_texts, previous.error, previous.ocr_page_count),
+            previous.ocr_version,
+        )
+    return ExtractedText(PdfStatus.NO_TEXT, ("",), None), 0
+
+
+class _Fetched(NamedTuple):
+    """One fetched attachment's new cache entry, and its caption attempt when this run made one."""
+
+    entry: PdfText
+    caption: Caption | None = None
+
+
+def _fetched_entry(
+    source: GraphSource,
+    url: str,
+    media: Media,
+    timeout: float,
+    ocr: bool,
+    captioner: Captioner | None,
+    previous: PdfText | None,
+) -> _Fetched:
+    """Fetch one attachment into memory, extract and caption it, and return its cache entry (bytes discarded).
+
+    A raster image is captioned when *captioner* is given and *previous* has no current
+    caption; otherwise it keeps *previous*'s caption.  A caption that failed — no answer —
+    also keeps *previous*'s, so the image stays due for the next run.
 
     A Local API error answering for this file (an HTTP error status, or a malformed
     response) yields a :attr:`PdfStatus.FETCH_FAILED` entry; anything else — the Local API
@@ -684,27 +785,45 @@ def _fetched_entry(source: GraphSource, url: str, ocr: bool, media: Media, timeo
     try:
         asset: Final[RoamAsset] = source.fetch_file(HttpUrl(url), timeout=timeout)
     except (requests.exceptions.HTTPError, ValidationError) as error:
-        return _failed_entry(f"{type(error).__name__}: {error}", media)
-    extraction: Final[ExtractedText] = (
-        extracted_svg_text(asset.contents)
-        if media is Media.SVG
-        else extracted_raster_text(asset.contents) if media is Media.RASTER else extracted_text(asset.contents, ocr=ocr)
-    )
-    return PdfText(
-        status=extraction.status,
-        extractor_version=EXTRACTOR_VERSION,
-        upload_name=asset.original_file_name,
-        byte_count=len(asset.contents),
-        page_texts=extraction.page_texts,
-        error=extraction.error,
-        extracted_at=_now(),
-        ocr_version=OCR_VERSION if ocr and media is not Media.SVG else 0,
-        ocr_page_count=extraction.ocr_page_count,
-        media=media,
+        return _Fetched(_failed_entry(f"{type(error).__name__}: {error}", media))
+    extraction: ExtractedText
+    ocr_version: int
+    match media:
+        case Media.SVG:
+            extraction, ocr_version = extracted_svg_text(asset.contents), 0
+        case Media.RASTER:
+            extraction, ocr_version = _raster_extraction(asset.contents, ocr, previous)
+        case Media.PDF:
+            extraction, ocr_version = extracted_text(asset.contents, ocr=ocr), OCR_VERSION if ocr else 0
+    caption: Caption | None = None
+    caption_fields: tuple[str | None, int, str | None] = (None, 0, None)
+    if previous is not None:
+        caption_fields = (previous.caption, previous.caption_version, previous.caption_model)
+    if media is Media.RASTER and captioner is not None and _needs_caption(previous):
+        caption = captioner(asset.contents)
+        if caption.outcome is not CaptionOutcome.FAILED:
+            caption_fields = (caption.text, CAPTION_VERSION, captioner.model)
+    return _Fetched(
+        PdfText(
+            status=extraction.status,
+            extractor_version=EXTRACTOR_VERSION,
+            upload_name=asset.original_file_name,
+            byte_count=len(asset.contents),
+            page_texts=extraction.page_texts,
+            error=extraction.error,
+            extracted_at=_now(),
+            ocr_version=ocr_version,
+            ocr_page_count=extraction.ocr_page_count,
+            media=media,
+            caption=caption_fields[0],
+            caption_version=caption_fields[1],
+            caption_model=caption_fields[2],
+        ),
+        caption,
     )
 
 
-@validate_call
+@validate_call(config=ConfigDict(arbitrary_types_allowed=True))
 def extract_pdf_texts(
     cache_path: Path,
     embeds: Sequence[PdfEmbed],
@@ -712,6 +831,7 @@ def extract_pdf_texts(
     retry_failed: bool = False,
     budget: PdfFetchBudget | None = None,
     ocr: bool = False,
+    captioner: Captioner | None = None,
 ) -> ExtractionSummary:
     """Fetch and extract every embedded PDF the cache lacks, caching each result as it lands.
 
@@ -729,6 +849,11 @@ def extract_pdf_texts(
     itself is failing (closed, or locked mid-run), not its files: the run aborts *without*
     recording that run of failures, so they are retried next time rather than cached.
 
+    With a *captioner*, every raster image without a current caption is captioned, fetched
+    again if need be.  A run of :data:`CONSECUTIVE_CAPTION_FAILURE_LIMIT` failed captions
+    in a row means the model's server is failing: captioning stops for the rest of the run,
+    and images due only for a caption stay pending.
+
     Args:
         cache_path: The PDF text cache's database file; created owner-only if absent.
         embeds: The graph's PDF embeds (:func:`pdf_embeds`).
@@ -738,6 +863,8 @@ def extract_pdf_texts(
         ocr: Whether to OCR pages without a text layer — and so to refetch cached PDFs whose
             blank pages no current OCR has read.  Ignored (with a warning) where on-device
             OCR is unavailable.
+        captioner: What captions raster images; ``None`` captions none.  Ignored (with a
+            warning saying why) when it is not available.
 
     Returns:
         The run's summary.
@@ -753,6 +880,9 @@ def extract_pdf_texts(
     run_ocr: Final[bool] = ocr and ocr_available()
     if ocr and not run_ocr:
         logger.warning("on-device OCR is unavailable here (macOS Vision via pyobjc); extracting text layers only")
+    run_captioner: Captioner | None = (
+        captioner if captioner is not None and Media.RASTER in media_by_url.values() and captioner.available() else None
+    )
     ocr_pages: int = 0
     connection: Final[sqlite3.Connection] = _connected_cache(cache_path)
     started: Final[float] = time.monotonic()
@@ -761,19 +891,32 @@ def extract_pdf_texts(
     try:
         cached: Final[dict[str, PdfText]] = _read_entries(connection)
         due: Final[list[str]] = [
-            url for url in urls if _needs_extraction(cached.get(url_key(url)), retry_failed, run_ocr, media_by_url[url])
+            url
+            for url in urls
+            if _needs_extraction(
+                cached.get(url_key(url)), retry_failed, run_ocr, run_captioner is not None, media_by_url[url]
+            )
         ]
         logger.info("%d distinct attachments; %d need extraction", len(urls), len(due))
         outcomes: Final[Counter[PdfStatus]] = Counter()
+        caption_outcomes: Final[Counter[CaptionOutcome]] = Counter()
+        caption_failure_run: int = 0
         failure_run: Final[list[tuple[str, PdfText]]] = []
         for url in due:
+            previous: PdfText | None = cached.get(url_key(url))
+            if run_captioner is None and not _needs_extraction(
+                previous, retry_failed, run_ocr, False, media_by_url[url]
+            ):
+                continue  # due only for a caption, and captioning has stopped
             elapsed: float = time.monotonic() - started
             if bounds.exhausted(fetched, fetched_bytes, elapsed):
                 logger.info("fetch budget reached after %d PDFs (%d bytes)", fetched, fetched_bytes)
                 break
             timeout: float = bounds.fetch_timeout(elapsed)
             try:
-                entry: PdfText = _fetched_entry(source, url, run_ocr, media_by_url[url], timeout)
+                result: _Fetched = _fetched_entry(
+                    source, url, media_by_url[url], timeout, run_ocr, run_captioner, previous
+                )
             except requests.exceptions.Timeout:
                 if timeout < FETCH_TIMEOUT_SECONDS:
                     logger.info(
@@ -783,10 +926,26 @@ def extract_pdf_texts(
                     )
                     break
                 logger.warning("no answer from Roam Desktop within %.0f s; recording the fetch as failed", timeout)
-                entry = _failed_entry(f"Timeout: no answer from Roam Desktop within {timeout:.0f} s", media_by_url[url])
+                result = _Fetched(
+                    _failed_entry(f"Timeout: no answer from Roam Desktop within {timeout:.0f} s", media_by_url[url])
+                )
+            entry: PdfText = result.entry
             fetched += 1
             fetched_bytes += entry.byte_count or 0
-            ocr_pages += entry.ocr_page_count
+            ocr_pages += entry.ocr_page_count if run_ocr else 0
+            if result.caption is not None:
+                caption_outcomes[result.caption.outcome] += 1
+                if result.caption.outcome is CaptionOutcome.FAILED:
+                    caption_failure_run += 1
+                    logger.warning("captioning an image failed: %s", result.caption.error)
+                    if caption_failure_run >= CONSECUTIVE_CAPTION_FAILURE_LIMIT:
+                        logger.warning(
+                            "%d captions failed in a row; captioning stops for the rest of this run",
+                            caption_failure_run,
+                        )
+                        run_captioner = None
+                else:
+                    caption_failure_run = 0
             if entry.status is PdfStatus.FETCH_FAILED:
                 failure_run.append((url, entry))
                 if len(failure_run) >= CONSECUTIVE_FETCH_FAILURE_LIMIT:
@@ -815,4 +974,5 @@ def extract_pdf_texts(
         fetched_bytes=fetched_bytes,
         ocr_page_count=ocr_pages,
         pending_count=len(due) - fetched,
+        captions=dict(caption_outcomes),
     )

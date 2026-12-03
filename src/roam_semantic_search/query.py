@@ -57,6 +57,9 @@ class SearchHit(BaseModel):
         attachment_name: For a ``pdf`` or ``image`` hit, the name the attachment was
             uploaded under, when known.
         attachment_page: For a ``pdf`` hit, the 1-based page the passage is on.
+        attachment_caption: For an ``image`` hit, what a local vision model says the image
+            shows, when it has said; ``text`` is then what the image itself says (by OCR),
+            possibly nothing.
         pdf_name: ``attachment_name`` for a ``pdf`` hit only (kept for earlier consumers).
         pdf_page: ``attachment_page`` for a ``pdf`` hit only (kept for earlier consumers).
     """
@@ -74,6 +77,7 @@ class SearchHit(BaseModel):
     kind: RecordKind
     attachment_name: str | None = None
     attachment_page: int | None = None
+    attachment_caption: str | None = None
     pdf_name: str | None = None
     pdf_page: int | None = None
 
@@ -144,7 +148,7 @@ def search_store(
     The query embeds with the store's own model; vector KNN and keyword BM25 rankings
     (each over a candidate pool well beyond *k*) fuse by reciprocal rank fusion, and the
     fused ranking collapses to the best-ranked chunk of each PDF (:func:`collapse_key`)
-    before the top *k* are taken.  A schema-v2 store is upgraded in place first.
+    before the top *k* are taken.  A schema-v2 or v3 store is upgraded in place first.
 
     Args:
         db_path: The store's database file.
@@ -197,6 +201,7 @@ def search_store(
                 kind=record.kind,
                 attachment_name=record.pdf_name,
                 attachment_page=record.pdf_page if record.kind is RecordKind.PDF else None,
+                attachment_caption=record.attachment_caption,
                 pdf_name=record.pdf_name if record.kind is RecordKind.PDF else None,
                 pdf_page=record.pdf_page if record.kind is RecordKind.PDF else None,
             )

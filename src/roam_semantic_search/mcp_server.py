@@ -87,7 +87,9 @@ server: Final[MCPServer] = MCPServer(
         " of a PDF attached in the graph, and one of kind 'image' is text read from an attached image"
         " (an SVG's XML, or a photo or screenshot by OCR): its uid is the block carrying the attachment,"
         " attachment_name names it, and"
-        " attachment_page gives a PDF's page. An index is a snapshot of its"
+        " attachment_page gives a PDF's page. An image hit's attachment_caption, when present, is what a"
+        " local vision model says the image shows — a machine description, not the user's words — and its"
+        " text is what the image itself says, possibly nothing. An index is a snapshot of its"
         " graph: call refresh_index first when freshness matters (needs Roam Desktop running)."
     ),
 )
@@ -415,7 +417,10 @@ def semantic_search(graph: str, query: str, k: int = 10) -> SearchResponse:
     (a passage of a PDF attached in the graph), or ``image`` (text read from an attached
     image — an SVG's, or a raster image's by OCR).  An attachment hit's ``uid`` is the block that carries the
     attachment, ``attachment_name`` names it, and ``attachment_page`` gives a PDF's page;
-    each attachment appears at most once, as its best-matching passage.
+    each attachment appears at most once, as its best-matching passage.  An ``image`` hit's
+    ``attachment_caption``, when present, is what a local vision model says the image shows
+    (a machine description, not the user's words); its ``text`` is then what the image
+    itself says, possibly nothing.
 
     The index is a snapshot, but staleness is bounded: when the last capture is older
     than the staleness threshold (``ROAM_SEMANTIC_SEARCH_MAX_STALENESS``, default one

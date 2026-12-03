@@ -273,13 +273,13 @@ roam-semantic-search/
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
 - **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) DONE 2026-12-02 on
-  hippo, SCFH deferred.** Add to each raster image's record a short description of what
+  hippo, SCFH deferred; 7b (build) DONE 2026-12-02; 7c (backfill) next.** Add to each raster image's record a short description of what
   it shows, written by a local vision model, so a photo with no text is findable by its
   subject and a screenshot by its kind. Planned around Apple's on-device Foundation Model
   (`fm`, macOS 27); 7a found that captions more than double how often a search finds its
   image, from either model, and do not crowd results even with every image captioned,
-  but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama) useful, so 7b would use
-  qwen3-vl. 7b builds only if 7a justifies it; 7c backfills. The feasibility test,
+  but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama) useful, so 7b built
+  captioning on qwen3-vl through Ollama. 7c backfills. The feasibility test,
   design, sub-phases, and 7a's results are in *Image captions* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
@@ -701,53 +701,91 @@ identifies. Whether that helps search is the open question 7a must answer.
 
 ### Design
 
-- **Captioner.** Apple's `system` model through `fm serve`, which a captioning run starts
-  as a child process and stops when it ends, listening on a Unix socket in a fresh
-  owner-only directory under `$TMPDIR` (short enough for the 104-char limit; unlike TCP on
-  loopback, it shuts out other local users). Every request names model `system`, and the
-  client refuses any other, so no image can reach Private Cloud Compute. Ollama exposes the
-  same Chat Completions API, so one client should also drive an Ollama vision model (that
-  it takes image parts there is for 7a to confirm) — the fallback if 7a finds Apple's model
-  wanting. 7a also looks at Apple's
-  Python SDK, which would caption in-process with no server to manage.
-- **Availability.** Captioning needs macOS 27 or later, Apple Intelligence on, and the
-  `fm` license accepted; `fm serve`'s `/health` says whether `system` is available. Where
-  it is not, a run warns and goes on without captions, as OCR does where Vision is
-  missing.
-- **Prompt.** What is visible, in one or two sentences, plus anything drawn on the image —
-  boxes, arrows, circles, highlights — since that marks what the picture is for. The
-  purpose itself comes from the host block's breadcrumb, which already leads the record's
-  embed input; the caption does not guess at it. 7a compares two prompts and the model's
-  `content-tagging` use case.
-- **Refusals.** The system model has guardrails, and a refusal or apology must never be
-  indexed as a description. A guardrail error, an empty reply, or a reply matching a
-  refusal pattern counts as no caption. 7a measures how often it happens — medical
-  documents and photos of people are the likely cases.
-- **Cache.** The attachment text cache goes to schema v4, migrated in place, adding
-  `caption`, `caption_version` (0 for none), and `caption_model`. Captions are versioned
-  apart from OCR (`CAPTION_VERSION`, bumped for a new prompt or model), so a change
-  re-captions images without touching PDFs. A failed caption leaves `caption_version` at
-  0 for the next run to retry; the OCR result still lands. A macOS update that changes
-  the model does not by itself trigger re-captioning — that would be a surprise 1 GB
-  refetch — but `caption_model` records which model wrote each caption.
-- **Fetching.** Raster images only. A run with captions on fetches an image whose
-  caption is missing or older than `CAPTION_VERSION`, and one fetch feeds both OCR and
-  the caption, so a new image costs one fetch. Image bytes are not kept, so the ~1,700
-  images already OCR'd must be fetched once more (~1 GB), under the existing budgets.
-- **Records.** An image record's text becomes its caption, then its OCR text; its embed
-  input is the breadcrumb, `Image "<upload name>"`, the caption, then the OCR text, so the
-  caption always leads chunk 0. An image with a caption but no OCR text now yields a
-  record (today it yields none). Keyword ranking sees the caption's words too. Hits gain
-  `attachment_caption`, so a reader can tell what the model described from what the image
-  says.
-- **Where it runs.** The CLI only: `build`, `refresh`, and `extract-pdfs` caption by
-  default where the model is available (`--captions/--no-captions`); the MCP server never
-  does, as with OCR.
-- **Privacy.** Images stay in memory and go only to the on-device model, over a private
-  socket; captions live in the owner-only cache and index, like OCR text. The `fm` terms
-  bar programmatic use of Apple models "except as expressly permitted"; `fm serve`, the
-  `fm` CLI, and its Python SDK are Apple's documented routes for scripts (WWDC26 session
-  334, "Build AI-powered scripts with the fm CLI and Python SDK").
+Planned around Apple's model and `fm serve`; revised for 7b (2026-12-02) after 7a chose
+qwen3-vl.
+
+- **Captioner.** qwen3-vl 8B (`qwen3-vl:8b`, Q4_K_M) served by Ollama, the server that
+  already embeds the index, through its Chat Completions endpoint
+  (`/v1/chat/completions`), the endpoint 7a's rated captions came from. Like the
+  embedding client, the client refuses any base URL that is not loopback. Each image
+  goes inline as a base64 JPEG data URL. ImageIO makes the JPEG in memory, longest side
+  at most 1,536 px, because Ollama cannot decode HEIC, TIFF, or AVIF. No image is
+  written to disk. Temperature is 0. `--caption-model` names another model.
+- **Why not the instruct tag.** Both tags were timed on five macOS system pictures
+  (2026-12-02):
+  - `qwen3-vl:8b-instruct` took 1.7–6.8 s an image; `qwen3-vl:8b` took 6.2–15.0 s.
+  - The instruct tag ignored "one or two plain sentences". Four of its five replies ran
+    to 50–100 words of markdown bullets or paragraphs, and one guessed at the picture's
+    purpose ("promotional art for a video game").
+  - The reasoning tag kept to one or two sentences each time.
+
+  The reasoning tag is also the one Joe rated. Its extra time is mostly a one-time cost:
+  about 3 hours for hippo's backfill, then seconds per new image.
+- **Availability.** A run asks Ollama (`/api/show`) whether the model is pulled. If
+  Ollama is not answering, the model is missing, or ImageIO (pyobjc's Quartz) is not
+  installed, the run warns and goes on without captions, as OCR does without Vision.
+- **Prompt.** 7a's prompt b, as the system message:
+
+  > Describe this image for a search index in one or two plain sentences: what it
+  > shows, any notable objects, setting, and the kind of image (photo, screenshot,
+  > diagram, scan). State only what is visible. If something is drawn on the image to
+  > point at part of it (a box, arrow, circle, or highlight), say what it marks. Name
+  > things specifically when you can tell what they are, such as a plant's species, a
+  > product's brand, or a document's issuer; otherwise describe them plainly.
+
+  The user message is "Describe the image." The purpose comes from the host block's
+  breadcrumb, which leads the record's embed input, so the caption does not guess at it.
+- **Refusals and failures.** A refusal or apology must never be indexed as a
+  description. Before a reply is judged, any `<think>` block that leaks into it is
+  dropped, and a reply over 1,000 characters (twice 7a's longest) is cut at a word. Every
+  image then ends one of three ways:
+  - **Captioned.** The reply is kept.
+  - **Declined.** The model answered with nothing usable: an empty reply, or one that
+    matches 7a's refusal pattern (an apology, "I can't…", "as an AI"). An image ImageIO
+    cannot decode counts too. A declined image is recorded as captioned with no text at
+    the current `CAPTION_VERSION`, so the same answer is not refetched every run.
+  - **Failed.** Ollama was unreachable, answered with an HTTP error, or gave no answer
+    within 120 s. Nothing is recorded, so the next run tries again. Three failures in a
+    row mean Ollama is down, not the images, so captioning stops for the rest of the run
+    and no further image is fetched for a caption alone.
+- **Cache.** The attachment text cache goes to schema v4, migrated in place, adding three
+  columns:
+  - `caption`.
+  - `caption_version`, 0 for never captioned.
+  - `caption_model`.
+
+  Captions are versioned apart from OCR. Bumping `CAPTION_VERSION` for a new prompt or
+  default model re-captions images without touching PDFs. A fetch for one reason keeps
+  what the cache already has for the other:
+  - An image refetched for its caption by a run without OCR keeps the OCR text an
+    earlier run found.
+  - An image refetched for new OCR keeps its caption.
+- **Fetching.** Raster images only. A run with captions on fetches an image the cache
+  lacks, or one whose `caption_version` is behind. One fetch feeds both OCR and the
+  caption, so a new image costs one fetch. Image bytes are not kept, so the images
+  already OCR'd must be fetched once more, about 1 GB, under the existing budgets
+  (500 MB a CLI run by default).
+- **Records.** An image's caption joins every record the image yields:
+  - **Embed input.** The breadcrumb, then `Image "<upload name>"`, the caption, and the
+    OCR chunk. The caption leads every chunk. 7a's put it in the first chunk only, but
+    an image rarely runs past one chunk.
+  - **Text.** The record's text stays what the image says (its OCR text, possibly
+    empty), and the caption has a field of its own. This way a reader can tell what the
+    model described from what the image says.
+  - **Images without OCR text.** An image with a caption but no OCR text yields one
+    record, with empty text. Today such an image yields none.
+  - **Keyword ranking.** The FTS text column holds the caption, then the text, so
+    keyword ranking sees the caption's words too.
+- **Store and hits.** The index store goes to schema v4 by adding an
+  `attachment_caption` column, in place; the migration re-embeds nothing. Hits carry
+  `attachment_caption`, the MCP server passes it on, and `search` prints it.
+- **Where it runs.** Captioning runs from the CLI only. `build`, `refresh`, and
+  `extract-pdfs` caption by default (`--captions/--no-captions`, `--caption-model`); the
+  MCP server never captions, as with OCR. The first CLI run after 7b therefore starts
+  the backfill, within the byte budget. That run is 7c's, after a Roam Desktop relaunch;
+  `--no-captions` keeps an earlier run quick.
+- **Privacy.** Images stay in memory and go only to the local Ollama server, on loopback.
+  Captions live in the owner-only cache and index, like OCR text.
 
 ### Sub-phases
 
@@ -762,9 +800,24 @@ identifies. Whether that helps search is the open question 7a must answer.
   and without caption records; a caption earns its place if targets rise and unrelated
   image records do not crowd the top ten. Also settle the captioner (Apple, Ollama, or
   both), the prompt, the Python SDK, and whether text-heavy screenshots are captioned.
-- **7b — build, only if 7a justifies it.** The captioner client and its `fm serve`
-  lifecycle, cache v4, the fetch rule, records and `attachment_caption`, the CLI flag,
-  README. Unit tests use a fake captioner; no model runs in the suite.
+- **7b — build.** 7a justified it. 7b builds the Ollama captioner client, cache v4, the
+  fetch rule, records and `attachment_caption` (store v4), the CLI flags, and the README.
+  Unit tests use a fake captioner; no model runs in the suite. SCFH's 7a sample stays
+  deferred: hippo's results settled the captioner, and 7c's rerun covers SCFH.
+  **DONE 2026-12-02.**
+  - **Code.** `caption.py` holds the client. 7b also adds cache v4, store v4,
+    `attachment_caption` on hits, and the `--captions/--no-captions` and
+    `--caption-model` flags.
+  - **Tests.** 57 new tests, 254 in all.
+  - **Live check.** Run on scratch copies of hippo's cache and index, with nothing
+    real touched:
+    - Both files migrated to v4 in place.
+    - Two `extract-pdfs --max-pdfs 3 --no-ocr` runs fetched three PDFs added since the
+      last refresh, then two images. Each image was captioned in about 9 s and kept
+      the OCR result an earlier run had cached.
+    - A refresh embedded the two image records.
+    - Searching "copper pipes and gas valves in the basement" ranked one of the images
+      first on both legs. It has no OCR text, so it had no record before.
 - **7c — backfill.** Relaunch Roam Desktop first (the 5b crash risk); hippo in two
   500 MB runs, SCFH in one, each only while its graph is open; refresh both; rerun 7a's
   visual queries against the real indexes; record the numbers here.
@@ -836,9 +889,9 @@ Findings:
 - **Captioning moves from minutes to hours.** At ~8.3 s an image, hippo's ~1,390 images
   take ~3.2 hours of captioning to backfill (Apple's model: ~30 minutes); a refresh
   captions only new images. The default `qwen3-vl:8b` tag reasons before every answer,
-  and neither `think: false` nor `reasoning_effort: "none"` turned that off; the instruct tag
-  (`qwen3-vl:8b-instruct`, untested, another ~5 GB) should be several times faster and
-  is the first thing 7b measures.
+  and neither `think: false` nor `reasoning_effort: "none"` turned that off. The instruct
+  tag (`qwen3-vl:8b-instruct`) is about twice as fast but ignores the prompt's length
+  (*Design*, "Why not the instruct tag"), so 7b keeps `qwen3-vl:8b`.
 - **Ollama takes image parts** on its Chat Completions endpoint, but cannot decode HEIC,
   TIFF, or AVIF, so each image goes to it as a JPEG made in memory by ImageIO, longest
   side 1,536 px.
@@ -885,8 +938,8 @@ The pass also showed:
   some 0.9 GB of images through `file.get` since its launch that morning, without a
   failed fetch. 7c's runs are within that, but relaunching first still stands.
 
-Still open before 7b: SCFH's sample (deferred 2026-12-02). For 7c: ordinary searches in
-the rerun.
+Still open: SCFH's sample (deferred 2026-12-02; 7b went ahead on hippo's results). For
+7c: ordinary searches in the rerun.
 
 ### Risks
 
@@ -894,9 +947,10 @@ the rerun.
   make near-duplicate records that surface for any vague query. 7a's search check is the
   test; dropping captions below a word count, or matching a generic pattern, is the
   remedy if needed.
-- **A refusal indexed as fact** — guarded above, but a new phrasing could slip through;
-  7a collects the refusals actually seen.
-- **The model moves with macOS.** Caption style can change across OS updates, leaving a
+- **A refusal indexed as fact** — guarded above, but a new phrasing could slip through.
+  7a saw none from qwen3-vl in 50 images.
+- **The model moves with Ollama.** Pulling the same tag again can bring new weights, and
+  `caption_model` records the tag, not the weights. Caption style can drift, leaving a
   mixed corpus until a deliberate `CAPTION_VERSION` bump.
 - **Roam Desktop under another ~1 GB of `file.get`** — relaunch first, and keep the byte
   budgets (5b, 6c).

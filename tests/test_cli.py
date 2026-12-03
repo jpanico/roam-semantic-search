@@ -1,4 +1,4 @@
-"""Tests for the CLI's open-window gate (what a scheduled run does when the graph is closed) and extract-pdfs."""
+"""Tests for the CLI: the open-window gate (a scheduled run on a closed graph), extract-pdfs, and options."""
 
 from pathlib import Path
 from typing import Final
@@ -8,6 +8,7 @@ from guffin.roam.local_api import ApiEndpoint
 from typer.testing import CliRunner
 
 from roam_semantic_search import cli
+from roam_semantic_search.caption import DEFAULT_CAPTION_MODEL, CaptionOutcome, OllamaCaptioner
 from roam_semantic_search.graph_windows import WindowState
 from roam_semantic_search.pdf_text import ExtractionSummary, PdfFetchBudget, PdfStatus
 from roam_semantic_search.refresh import RefreshSummary
@@ -134,6 +135,27 @@ class TestExtractPdfs:
         assert "extracted 2" in result.output
         assert "1 no-text, 1 ok" in result.output
 
+    def test_reports_caption_outcomes(
+        self, tmp_path: Path, pdf_run: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        received: Final[dict[str, object]] = {}
+
+        def extract_pdf_texts(*args: object, **kwargs: object) -> ExtractionSummary:
+            received.update(kwargs)
+            return ExtractionSummary(
+                distinct_count=3,
+                current_count=0,
+                outcomes={PdfStatus.NO_TEXT: 3},
+                pending_count=0,
+                captions={CaptionOutcome.DECLINED: 1, CaptionOutcome.CAPTIONED: 2},
+            )
+
+        monkeypatch.setattr(cli, "extract_pdf_texts", extract_pdf_texts)
+        result = runner.invoke(cli.app, ["extract-pdfs", "--graph", "SCFH", "--pdf-cache", str(tmp_path / "c.db")])
+        assert result.exit_code == 0
+        assert "2 captioned, 1 declined" in result.output
+        assert isinstance(received["captioner"], OllamaCaptioner)
+
     def test_a_failing_graph_aborts_with_exit_1(
         self, tmp_path: Path, pdf_run: list[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -169,6 +191,28 @@ class TestPdfBudgetOptions:
         runner.invoke(cli.app, ["refresh", "--graph", "SCFH", "--db", str(store), "--no-ocr"])
         assert received["ocr"] is False
         assert "PDFs: 0 fetched" in result.output
+
+    def test_refresh_captions_by_default_with_the_default_model(
+        self, store: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        received: Final[dict[str, object]] = {}
+
+        def refresh_store(db_path: Path, endpoint: str, **kwargs: object) -> RefreshSummary:
+            received.update(kwargs)
+            return SUMMARY
+
+        def api_endpoint(selector: str, port: int | None, token: str | None) -> str:
+            return "endpoint"
+
+        monkeypatch.setattr(cli, "refresh_store", refresh_store)
+        monkeypatch.setattr(cli, "_api_endpoint", api_endpoint)
+        runner.invoke(cli.app, ["refresh", "--graph", "SCFH", "--db", str(store)])
+        captioner: Final[object] = received["captioner"]
+        assert isinstance(captioner, OllamaCaptioner) and captioner.model == DEFAULT_CAPTION_MODEL
+        runner.invoke(cli.app, ["refresh", "--graph", "SCFH", "--db", str(store), "--caption-model", "llava:7b"])
+        assert isinstance(received["captioner"], OllamaCaptioner) and received["captioner"].model == "llava:7b"
+        runner.invoke(cli.app, ["refresh", "--graph", "SCFH", "--db", str(store), "--no-captions"])
+        assert received["captioner"] is None
 
     def test_extract_pdfs_takes_count_and_byte_bounds(
         self, tmp_path: Path, pdf_run: list[str], monkeypatch: pytest.MonkeyPatch

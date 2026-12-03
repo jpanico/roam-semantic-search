@@ -40,6 +40,7 @@ from guffin.roam.local_api import ApiEndpoint
 from guffin.roam.local_api_source import LocalApiGraphSource
 from numpy.typing import NDArray
 
+from roam_semantic_search.caption import DEFAULT_CAPTION_MODEL, Captioner, CaptionOutcome, OllamaCaptioner
 from roam_semantic_search.embed import DEFAULT_EMBED_MODEL, DEFAULT_OLLAMA_URL, embed_texts
 from roam_semantic_search.fetch import fetch_graph
 from roam_semantic_search.graph_registry import RegisteredGraph, local_api_port, registered_graphs, resolve_graph
@@ -107,6 +108,14 @@ OcrOption = Annotated[
         help="Read scanned PDF pages by on-device OCR (macOS Vision; about a second a page)",
     ),
 ]
+CaptionsOption = Annotated[
+    bool,
+    typer.Option(
+        "--captions/--no-captions",
+        help="Describe attached images with a local vision model through Ollama (several seconds an image)",
+    ),
+]
+CaptionModelOption = Annotated[str, typer.Option("--caption-model", help="The Ollama vision model that captions")]
 DEFAULT_MAX_PDF_MB: Final[float] = 500.0
 """A CLI run's default PDF byte budget: well under the ~1.3 GB after which a run crashed Roam Desktop."""
 RequireOpenWindowOption = Annotated[
@@ -159,13 +168,41 @@ def _outcomes(summary: ExtractionSummary) -> str:
     return ", ".join(f"{count} {status}" for status, count in sorted(summary.outcomes.items())) or "none"
 
 
+def _captioner(captions: bool, caption_model: str, ollama_url: str) -> Captioner | None:
+    """The captioner the ``--captions`` / ``--caption-model`` options ask for, or ``None`` for none.
+
+    Whether it can run is asked later, once, by the extraction that would use it.
+    """
+    return OllamaCaptioner(model=caption_model, base_url=ollama_url) if captions else None
+
+
+def _captions(summary: ExtractionSummary) -> str:
+    """An extraction's caption attempts as ``"; 12 captioned, 1 declined"``, or ``""`` when it made none."""
+    if not summary.captions:
+        return ""
+    counts: Final[list[str]] = [
+        f"{summary.captions[outcome]} {outcome}" for outcome in CaptionOutcome if outcome in summary.captions
+    ]
+    return "; " + ", ".join(counts)
+
+
 def _fetch_pdfs(
-    cache_path: Path, embeds: Sequence[PdfEmbed], api_endpoint: ApiEndpoint, budget: PdfFetchBudget, ocr: bool
+    cache_path: Path,
+    embeds: Sequence[PdfEmbed],
+    api_endpoint: ApiEndpoint,
+    budget: PdfFetchBudget,
+    ocr: bool,
+    captioner: Captioner | None,
 ) -> ExtractionSummary | None:
     """Fetch what the cache lacks within *budget*, reporting a failure rather than raising it."""
     try:
         return extract_pdf_texts(
-            cache_path, embeds, LocalApiGraphSource(api_endpoint=api_endpoint), budget=budget, ocr=ocr
+            cache_path,
+            embeds,
+            LocalApiGraphSource(api_endpoint=api_endpoint),
+            budget=budget,
+            ocr=ocr,
+            captioner=captioner,
         )
     except (RuntimeError, requests.exceptions.RequestException) as error:
         typer.echo(f"fetching PDFs failed; indexing the cached PDF text only: {error}", err=True)
@@ -239,11 +276,15 @@ def build(
     max_pdfs: MaxPdfsOption = None,
     max_pdf_mb: MaxPdfMbOption = DEFAULT_MAX_PDF_MB,
     ocr: OcrOption = True,
+    captions: CaptionsOption = True,
+    caption_model: CaptionModelOption = DEFAULT_CAPTION_MODEL,
 ) -> None:
     """Fetch the graph, normalize, embed locally, and (re)write the index store.
 
     Attached PDFs the PDF text cache lacks are fetched first, within ``--max-pdfs`` and
     ``--max-pdf-mb``; any left over are indexed by a later ``refresh`` or ``extract-pdfs``.
+    Attached images are read by OCR and, with ``--captions`` (the default), described by a
+    local vision model; an image without a current caption is fetched again for one.
     """
     api_endpoint: Final[ApiEndpoint] = _api_endpoint(graph, port, token)
     resolved_db: Final[Path] = _store_path(graph, db_path)
@@ -259,11 +300,12 @@ def build(
             api_endpoint,
             _fetch_budget(max_pdfs, max_pdf_mb),
             ocr,
+            _captioner(captions, caption_model, ollama_url),
         )
         if extraction is not None:
             typer.echo(
                 f"PDFs: fetched {extraction.extracted_count} ({_outcomes(extraction)};"
-                f" {extraction.ocr_page_count} pages by OCR), {extraction.pending_count} pending"
+                f" {extraction.ocr_page_count} pages by OCR{_captions(extraction)}), {extraction.pending_count} pending"
             )
         records.extend(attachment_records(rows, cached_pdf_texts(cache), include_daily_notes=include_daily_notes))
     pdf_count: Final[int] = sum(1 for record in records if record.kind is RecordKind.PDF)
@@ -329,14 +371,17 @@ def refresh(
         int | None, typer.Option("--max-pdf-embeds", min=0, help="Embed at most this many PDF passages")
     ] = None,
     ocr: OcrOption = True,
+    captions: CaptionsOption = True,
+    caption_model: CaptionModelOption = DEFAULT_CAPTION_MODEL,
     require_open_window: RequireOpenWindowOption = False,
 ) -> None:
     """Incrementally update the store: re-embed only changed records, delete vanished ones.
 
     Attached PDFs the PDF text cache lacks are fetched first, within ``--max-pdfs`` and
     ``--max-pdf-mb``; ``--max-pdf-embeds`` caps how many PDF passages are embedded, the rest
-    waiting for the next refresh (page and block edits are never held back).  A schema-v2
-    store is upgraded in place first, embeddings kept.
+    waiting for the next refresh (page and block edits are never held back).  Attached
+    images are captioned as in ``build``.  A schema-v2 or v3 store is upgraded in place
+    first, embeddings kept.
 
     Fetching reaches the graph through the Roam Local API, and a request naming a graph Roam
     Desktop does not have open makes it open a window — an unlock prompt, for an encrypted
@@ -362,6 +407,7 @@ def refresh(
         pdf_fetch_budget=_fetch_budget(max_pdfs, max_pdf_mb),
         max_pdf_embeds=max_pdf_embeds,
         ocr=ocr,
+        captioner=_captioner(captions, caption_model, ollama_url),
     )
     elapsed: Final[float] = time.perf_counter() - started
     typer.echo(
@@ -371,8 +417,8 @@ def refresh(
     )
     if include_pdfs:
         typer.echo(
-            f"PDFs: {summary.pdf_fetched_count} fetched, {summary.pdf_pending_count} still to fetch,"
-            f" {summary.embed_deferred_count} passages left to embed"
+            f"PDFs: {summary.pdf_fetched_count} fetched ({summary.captioned_count} images captioned),"
+            f" {summary.pdf_pending_count} still to fetch, {summary.embed_deferred_count} passages left to embed"
         )
     if summary.pdf_error is not None:
         typer.echo(f"fetching PDFs failed; indexed the cached PDF text only: {summary.pdf_error}", err=True)
@@ -390,6 +436,9 @@ def extract_pdfs(
     max_pdfs: MaxPdfsOption = None,
     max_pdf_mb: MaxPdfMbOption = DEFAULT_MAX_PDF_MB,
     ocr: OcrOption = True,
+    captions: CaptionsOption = True,
+    caption_model: CaptionModelOption = DEFAULT_CAPTION_MODEL,
+    ollama_url: OllamaUrlOption = DEFAULT_OLLAMA_URL,
     require_open_window: RequireOpenWindowOption = False,
 ) -> None:
     """Fetch the graph's attached PDFs and images and cache their text, for indexing.
@@ -397,7 +446,9 @@ def extract_pdfs(
     Every PDF a block embeds is fetched decrypted through the Roam Local API, held in memory
     only, and its text layer cached page by page in an owner-only file; already-cached PDFs
     are skipped, so a run picks up where the last one stopped, and ``--max-pdfs`` /
-    ``--max-pdf-mb`` bound one run.  Reaching the graph can make
+    ``--max-pdf-mb`` bound one run.  Images are read by OCR and, with ``--captions`` (the
+    default), described by a local vision model through Ollama; an image already cached
+    but without a current caption is fetched again for one.  Reaching the graph can make
     Roam Desktop open a window for it — see ``refresh`` for ``--require-open-window``.
     """
     if require_open_window and _open_window_refused(graph):
@@ -415,6 +466,7 @@ def extract_pdfs(
             retry_failed=retry_failed,
             budget=_fetch_budget(max_pdfs, max_pdf_mb),
             ocr=ocr,
+            captioner=_captioner(captions, caption_model, ollama_url),
         )
     except RuntimeError as error:
         typer.echo(f"aborted: {error}", err=True)
@@ -423,7 +475,8 @@ def extract_pdfs(
     typer.echo(
         f"{resolved_cache}: {summary.distinct_count} distinct attachments in {len(embeds)} embeds;"
         f" extracted {summary.extracted_count} ({summary.fetched_bytes / 1_000_000:.0f} MB) in {elapsed:.1f}s"
-        f" ({_outcomes(summary)}; {summary.ocr_page_count} pages by OCR); {summary.current_count} already current,"
+        f" ({_outcomes(summary)}; {summary.ocr_page_count} pages by OCR{_captions(summary)});"
+        f" {summary.current_count} already current,"
         f" {summary.pending_count} pending"
     )
 
@@ -448,7 +501,9 @@ def search(
         ranks: str = f"v:{hit.vector_rank or '-'} k:{hit.keyword_rank or '-'}"
         typer.echo(f"{rank:2}. (({hit.uid}))  [{kind}  score {hit.score:.4f}  {ranks}]")
         typer.echo(f"    {hit.breadcrumb}")
-        if not hit.is_page:
+        if hit.attachment_caption:
+            typer.echo(f"    caption: {hit.attachment_caption[:_TEXT_PREVIEW_MAX_CHARS]}")
+        if not hit.is_page and hit.text:
             typer.echo(f"    {hit.text[:_TEXT_PREVIEW_MAX_CHARS]}")
 
 
