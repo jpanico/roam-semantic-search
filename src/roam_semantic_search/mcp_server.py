@@ -89,7 +89,12 @@ server: Final[MCPServer] = MCPServer(
         " attachment_name names it, and"
         " attachment_page gives a PDF's page. An image hit's attachment_caption, when present, is what a"
         " local vision model says the image shows — a machine description, not the user's words — and its"
-        " text is what the image itself says, possibly nothing. An index is a snapshot of its"
+        " text is what the image itself says, possibly nothing. A hit carries no image: to let the user"
+        " see an attachment, offer to open the hit's block in Roam Desktop's right sidebar (the Roam MCP"
+        " server's open_sidebar, with the hit's uid), where Roam shows it and nothing leaves the machine —"
+        " but only when the search response's graph_window is 'open'. Otherwise say the graph must first"
+        " be open in Roam Desktop: a request naming a graph Roam does not have open makes Roam open it,"
+        " and an encrypted graph then asks for its password. An index is a snapshot of its"
         " graph: call refresh_index first when freshness matters (needs Roam Desktop running)."
     ),
 )
@@ -142,6 +147,9 @@ class SearchResponse(BaseModel):
             ``refreshed_at``, so a caller can judge staleness).
         refresh: What the pre-search staleness check did — whether these hits come
             from a just-refreshed index or an aging snapshot.
+        graph_window: Whether Roam Desktop reports the graph open, asked without naming
+            it to Roam — so whether a hit's block can be opened in Roam without making
+            Roam open the graph.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -149,6 +157,7 @@ class SearchResponse(BaseModel):
     hits: tuple[SearchHit, ...]
     index: StoreMeta
     refresh: AutoRefresh
+    graph_window: WindowState
 
 
 class IndexSummary(BaseModel):
@@ -430,6 +439,13 @@ def semantic_search(graph: str, query: str, k: int = 10) -> SearchResponse:
     the response's ``refresh`` field says which of these happened, so check it when
     currency matters.
 
+    A hit carries no image or file.  The response's ``graph_window`` is ``open`` when
+    Roam Desktop reports the graph open, ``closed`` when it does not, and ``unknown`` when
+    Roam gives no answer.  Only when it is ``open`` can a hit's block be opened in Roam —
+    the Roam MCP server's ``open_sidebar`` with the hit's ``uid`` — for the user to see an
+    attachment without Roam opening the graph (an encrypted graph would ask for its
+    password).
+
     Args:
         graph: Which graph to search, by nickname — see ``list_indexes``.
         query: Natural-language query — paraphrase works; exact terms also rank.
@@ -443,7 +459,12 @@ def semantic_search(graph: str, query: str, k: int = 10) -> SearchResponse:
     db_path: Final[Path] = _store_for(graph)
     refresh: Final[AutoRefresh] = _ensured_fresh(graph, db_path)
     hits: Final[list[SearchHit]] = search_store(db_path, query, k=k, ollama_url=_ollama_url())
-    return SearchResponse(hits=tuple(hits), index=read_meta(db_path), refresh=refresh)
+    return SearchResponse(
+        hits=tuple(hits),
+        index=read_meta(db_path),
+        refresh=refresh,
+        graph_window=window_state_for(resolve_graph(graph).name),
+    )
 
 
 @server.tool()

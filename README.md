@@ -294,6 +294,13 @@ PDF's page (`pdf_name` / `pdf_page` repeat them for PDF hits). An `image` hit's
 `text` is then what the image itself says, possibly nothing. Each attachment appears at
 most once, as its best-matching passage.
 
+A hit carries no image, so a search never sends one into a conversation. To see an
+attachment, open the hit's block in Roam Desktop: the server's instructions tell Claude to
+offer that through the Roam MCP server's `open_sidebar`, but only when the response's
+`graph_window` is `open` — Roam Desktop reports the graph open, asked without naming it.
+A request naming a graph Roam does not have open makes Roam open it, and an encrypted
+graph then asks for its password; `closed` or `unknown` means open the graph first.
+
 Every refresh the server runs carries a small PDF budget — 10 PDFs, 50 MB, 15 s, and 250
 passage embeddings; the 15 s also bounds the wait on any one fetch, and a fetch it cuts
 off is left for the next refresh — and its summary reports `pdf_pending_count` and

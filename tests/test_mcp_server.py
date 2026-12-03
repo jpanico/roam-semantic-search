@@ -155,6 +155,46 @@ class TestEnsuredFreshWindowGate:
         assert reached == ["SCFH"]
 
 
+class TestSearchReportsGraphWindow:
+    """semantic_search says whether Roam has the graph open, so a hit's block can be opened there safely."""
+
+    @pytest.mark.parametrize("state", list(WindowState))
+    def test_the_window_state_rides_with_the_hits(self, monkeypatch: pytest.MonkeyPatch, state: WindowState) -> None:
+        asked: Final[list[str]] = []
+
+        def ensure_current_code() -> None:
+            return None
+
+        def store_for(graph: str) -> Path:
+            return Path("ignored.db")
+
+        def ensured_fresh(graph: str, db_path: Path) -> AutoRefresh:
+            return AutoRefresh(outcome=RefreshOutcome.FRESH, age_seconds=1.0, threshold_seconds=3600)
+
+        def search_store(db_path: Path, query: str, **kwargs: object) -> list[object]:
+            return []
+
+        def read_meta(db_path: Path) -> StoreMeta:
+            return meta_with("2026-08-07T17:00:00+00:00", None)
+
+        def resolve_graph(selector: str) -> RegisteredGraph:
+            return RegisteredGraph(name="hippo")
+
+        def window_state_for(graph_name: str) -> WindowState:
+            asked.append(graph_name)
+            return state
+
+        monkeypatch.setattr(mcp_server, "ensure_current_code", ensure_current_code)
+        monkeypatch.setattr(mcp_server, "_store_for", store_for)
+        monkeypatch.setattr(mcp_server, "_ensured_fresh", ensured_fresh)
+        monkeypatch.setattr(mcp_server, "search_store", search_store)
+        monkeypatch.setattr(mcp_server, "read_meta", read_meta)
+        monkeypatch.setattr(mcp_server, "resolve_graph", resolve_graph)
+        monkeypatch.setattr(mcp_server, "window_state_for", window_state_for)
+        assert mcp_server.semantic_search("brain", "anything").graph_window is state
+        assert asked == ["hippo"]
+
+
 class TestInteractivePdfBudget:
     """Every refresh the server runs carries the interactive PDF budget, and reports what it left."""
 
