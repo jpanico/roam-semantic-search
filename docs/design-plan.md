@@ -283,6 +283,10 @@ roam-semantic-search/
   captioning on qwen3-vl through Ollama. 7c captioned 1,386 of hippo's 1,388 images, and
   Joe's image searches now find 12 of 20 targets, up from 6. The feasibility test,
   design, sub-phases, and 7a's and 7c's results are in *Image captions* below.
+- **Phase 8 — Apple Photos library: PLANNED 2026-12-03; 8a (measure) next, once 7c's
+  SCFH run has freed the GPU.** Index the local Photos library with Phase 7's machinery,
+  adding what Roam's images lack: who is in a photo, where, and when. Measurements,
+  design, and sub-phases are in *Apple Photos* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
 
@@ -1023,6 +1027,97 @@ looping image's remedy.
   mixed corpus until a deliberate `CAPTION_VERSION` bump.
 - **Roam Desktop under another ~1 GB of `file.get`** — relaunch first, and keep the byte
   budgets (5b, 6c).
+- **Captions invent names.** A caption that cannot read cursive guesses a name: two
+  signatures in hippo came back as "Rajesh Kumar" and "Emily Brown" (seen 2026-12-03,
+  after 7c). A later `CAPTION_VERSION` could tell the model never to read a name from
+  handwriting.
+
+## Apple Photos (Phase 8 plan, 2026-12-03)
+
+Joe asked whether the image indexing could cover his Photos library. Most of Phase 7's
+machinery is not specific to Roam: the qwen3-vl captioner through Ollama, OCR, local
+embeddings, hybrid search, the store, and the MCP server. Only fetching and records are.
+Photos also adds what Roam's images lack. A caption cannot say who is in a photo ("a
+person"), but Photos knows the people Joe has named, and where and when each photo was
+taken.
+
+This stretches the project's scope (*Constraints*: the graph is the source, and results
+link back to Roam). The privacy constraint carries over unchanged. A Photos hit links
+back to the Photos app instead of Roam.
+
+### Measured (2026-12-03, read-only)
+
+Counts come from `Photos.sqlite`, opened read-only as immutable, so they may miss the last
+few minutes. Photos was not asked anything, and nothing was written.
+
+| Measurement | Result |
+|---|---|
+| Library | `~/Pictures/Photos Library.photoslibrary`; `database/Photos.sqlite` is 903 MB |
+| Assets, not trashed | 22,544 photos and 1,023 videos, December 2003 to 2026-12-02 |
+| Named people | 22 |
+| Favorites | 9 photos |
+| On disk | originals 6.9 GB, previews (`resources/derivatives`) 6.8 GB. Most originals are probably in iCloud ("Optimize Mac Storage"); unchecked |
+| Captioning cost | at 7c's ~10 s an image, every photo is about 62 hours of GPU |
+
+### Design (draft; 8a settles the open parts)
+
+- **A new source beside the graphs.** A `photos` index with its own store in the same
+  schema family, listed by `list_indexes` and searched by `semantic_search`. Records are
+  keyed by the Photos asset UUID, not a Roam uid.
+- **Reading the library, never writing to it.** Two routes:
+  - **osxphotos**: open source. It reads `Photos.sqlite` and follows its undocumented
+    schema across macOS versions. It exposes people, albums, places, keywords, Photos'
+    labels, and the paths of originals and previews. Its support for macOS 27's Photos
+    is unverified.
+  - **PhotoKit through pyobjc**: Apple's API. It needs Photos permission, and it can hand
+    over an image at a chosen size.
+
+  8a picks one.
+- **Which image is captioned.** The local preview, not the original. 7b sends at most
+  1,536 px anyway, and previews stay on disk when the originals are in iCloud. A photo
+  with no local image waits rather than being downloaded.
+- **Records.** One per photo; videos come later, if at all. The embed input is date ›
+  place › albums › named people › Photos' labels › caption, then any OCR text. The
+  caption has its own field, as in 7b, and FTS covers all of it.
+- **Seeing a hit.** Open it in Photos, the counterpart of Roam's sidebar:
+  `tell application "Photos" to spotlight media item id "<uuid>/L0/001"`. The image
+  stays on the Mac. Untested on macOS 27.
+- **Captioning in batches.** Captioning is CLI-only, as in 7b, and each run has a count
+  or time budget, so 62 hours can run overnight in pieces. Metadata-only records come
+  first, which takes minutes; captions follow as they are made.
+- **Privacy.** As in 7b: images are read in place or held in memory, and go only to
+  Ollama on loopback. The store is owner-only. Named people make this index more
+  personal than the graphs' captions, so it never leaves the machine either.
+
+### Sub-phases
+
+- **8a — measure.** A read-only spike, after 7c's SCFH run. Settle the read route on
+  macOS 27, and check:
+  - whether previews are enough, and caption time on them;
+  - how many photos have no local image;
+  - which metadata is present (people, places, labels), and how an embed input reads.
+
+  Sample ~50 photos, spread evenly over the years. For the search check, Joe writes
+  ~15 searches for photos he remembers, some by person and some by scene. They rank
+  against a scratch store with and without captions, and the same searches go into
+  Photos' own search, which on macOS takes natural-language descriptions with Apple
+  Intelligence. That shows whether the index adds enough to what Photos already does.
+  Decide whether to build at all, which read route, and whether to caption every
+  photo or a subset.
+- **8b — build.** Only if 8a justifies it. A Photos source module, the store, CLI
+  `build`/`refresh` with budgets, the MCP server's `photos` index and hit fields, and the
+  open-in-Photos hint. Tests run against a fake library.
+- **8c — backfill.** Metadata for every photo, then captions in overnight batches;
+  record the numbers here.
+
+### Risks
+
+- **Photos' schema moves with macOS.** osxphotos or PhotoKit absorbs that, but a macOS
+  update can break reading until they catch up.
+- **Photos only in iCloud** get no caption until Photos downloads them.
+- **GPU time.** Captioning everything is ~62 hours and competes with other model work.
+- **Photos' own search may be enough.** 8a's comparison decides it.
+- **Photos also attached in Roam** would be found in both indexes. Acceptable for now.
 
 ## Open questions
 
