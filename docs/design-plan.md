@@ -272,14 +272,14 @@ roam-semantic-search/
   attached images: SVGs first (6a — their text is in the XML, no OCR needed), then,
   only if a measurement justifies it, raster images by OCR (6b measure, 6c build).
   Measurements, design, and sub-phases are in *Image attachments* below.
-- **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) partly DONE 2026-12-02,
-  hippo only.** Add to each raster image's record a short description of what it shows,
-  written by a local vision model, so a photo with no text is findable by its subject and
-  a screenshot by its kind. Planned around Apple's on-device Foundation Model (`fm`,
-  macOS 27); 7a found that captions more than double how often a search finds its image,
-  from either model, but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama)
-  useful, so 7b would use qwen3-vl. Crowding with every image captioned is untested, and
-  SCFH's sample is deferred; 7b builds only if 7a justifies it; 7c backfills. The feasibility test,
+- **Phase 7 — image captions: PLANNED 2026-12-02; 7a (measure) DONE 2026-12-02 on
+  hippo, SCFH deferred.** Add to each raster image's record a short description of what
+  it shows, written by a local vision model, so a photo with no text is findable by its
+  subject and a screenshot by its kind. Planned around Apple's on-device Foundation Model
+  (`fm`, macOS 27); 7a found that captions more than double how often a search finds its
+  image, from either model, and do not crowd results even with every image captioned,
+  but Joe rated Apple's generic or wrong and qwen3-vl's (Ollama) useful, so 7b would use
+  qwen3-vl. 7b builds only if 7a justifies it; 7c backfills. The feasibility test,
   design, sub-phases, and 7a's results are in *Image captions* below.
 
 ## Phase 0 results (2026-08-04, live SCFH)
@@ -827,18 +827,16 @@ Findings:
   it, so 7b would caption with qwen3-vl through Ollama, with the same Chat Completions
   client, and the `fm serve` lifecycle drops out. Prompt b changed none of Apple's
   ratings or ranks.
-- **Crowding is untested at full scale.** With 50 of ~1,390 images captioned, other
-  captioned images entered the 20 searches' top tens 6 times in all (as the store stands:
-  2) — small, but a full backfill captions ~28 times as many images, and vague searches
-  already crowd. The real test is the 20 searches against a store where every image has a
-  caption: 7c's rerun, or before 7b, an Apple pass over all of hippo's images (~45
-  minutes with fetches, ~1 GB through `file.get`, so relaunch Roam first) standing in for
-  qwen3-vl's. Remedies if it crowds: drop captions matching a generic pattern, or
-  weight image records down.
+- **Captions do not crowd results, at least in searches for images.** With every image
+  captioned, every target the sample's captions had found stayed in the top ten, and
+  other images took two of the ten places on average, against 1.2 as the store stands
+  (*Crowding test* below). 7b needs no remedy; 7c's rerun checks again with qwen3-vl's
+  longer captions. Remedies if it ever crowds: drop captions matching a generic
+  pattern, or weight image records down.
 - **Captioning moves from minutes to hours.** At ~8.3 s an image, hippo's ~1,390 images
   take ~3.2 hours of captioning to backfill (Apple's model: ~30 minutes); a refresh
-  captions only new images. The default `qwen3-vl:8b` tag reasons before every answer, and neither
-  `think: false` nor `reasoning_effort: "none"` turned that off; the instruct tag
+  captions only new images. The default `qwen3-vl:8b` tag reasons before every answer,
+  and neither `think: false` nor `reasoning_effort: "none"` turned that off; the instruct tag
   (`qwen3-vl:8b-instruct`, untested, another ~5 GB) should be several times faster and
   is the first thing 7b measures.
 - **Ollama takes image parts** on its Chat Completions endpoint, but cannot decode HEIC,
@@ -852,8 +850,43 @@ Findings:
 - **The Python SDK was not tried.** `apple-fm-sdk` 0.2.2 builds only against a full
   Xcode, which this machine lacks; with Apple's model out, it no longer matters.
 
-Still open before 7b: crowding at full scale (above), and SCFH's sample (deferred
-2026-12-02).
+**Crowding test (2026-12-02, live hippo).** Apple's model (prompt b) captioned every
+raster image OCR had seen — 1,329 beyond the sample, in 47 minutes, 831 MB through
+`file.get`, a median 1.2 s a caption — standing in for qwen3-vl, since in the search
+check its captions found images as often. Joe's 20 searches then ran against three store
+copies. "Non-image results kept" counts, over all 20 searches, the pages, blocks, and PDF
+passages in the as-it-is top ten that stayed there.
+
+| Store | Images captioned | Found | MRR | Other image hits per search (max) | Searches with 4+ | Non-image results kept |
+|---|---|---|---|---|---|---|
+| As it is | 0 | 6 / 20 | 0.15 | 1.2 (7) | 3 | 170 / 170 |
+| Sample captioned | 50 | 13 / 20 | 0.47 | 1.4 (7) | 3 | 159 / 170 |
+| All captioned | 1,371 | 13 / 20 | 0.40 | 2.0 (9) | 5 | 141 / 170 |
+
+Captioning every image lost no target: all 13 stayed in the top ten, three slipped
+(1st to 4th, 2nd to 7th, 1st to 3rd), and one rose to 1st. The extra image hits
+concentrated in searches that were already image-heavy: 14 of the 20 still had at most
+one other image. Of the earlier non-image results, 29 of 170 (17%) left the top ten,
+to the targets and other images that climbed in. All 20 searches were written to find images; Joe chose
+not to add ordinary ones, so how captions affect searches for notes is unmeasured, and
+7c's rerun should include some.
+
+The pass also showed:
+
+- **Apple's guardrails refuse ordinary images.** 7 of 1,329 (0.5%) came back as HTTP 500,
+  "The model's safety guardrails were triggered" — an error, not text, so the refusal
+  pattern never sees it. Joe looked at one: a harmless illustration of a cartoon
+  skeleton on a sofa with a cigarette in an ashtray. `fm respond --guardrails
+  permissive-content-transformations` captioned it correctly, and qwen3-vl captioned it
+  without trouble. Whether `fm serve` takes that setting is unchecked, and with qwen3-vl
+  chosen it no longer matters.
+- **One caption timed out** (300 s), while other model work shared the GPU.
+- **Roam Desktop held up.** Its main process grew from 704 MB to 1.65 GB over the pass,
+  some 0.9 GB of images through `file.get` since its launch that morning, without a
+  failed fetch. 7c's runs are within that, but relaunching first still stands.
+
+Still open before 7b: SCFH's sample (deferred 2026-12-02). For 7c: ordinary searches in
+the rerun.
 
 ### Risks
 

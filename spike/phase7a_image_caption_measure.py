@@ -36,6 +36,17 @@ the work directory is skipped.  Run with the project venv:
     .venv/bin/python spike/phase7a_image_caption_measure.py answers <answers.json>
     .venv/bin/python spike/phase7a_image_caption_measure.py search --graph brain
     .venv/bin/python spike/phase7a_image_caption_measure.py summary --graph brain
+
+The crowding test asks what the search check could not: whether captions on *every* image
+crowd other results out.  ``caption-all`` captions every raster image OCR has seen with
+Apple's model (prompt b) — the fast stand-in, since in the search check its captions
+found images as often as qwen3-vl's — and ``crowd`` ranks Joe's image searches, and any
+ordinary searches in ``ordinary.txt`` (one per line, owner-only, in the work directory),
+against the store as it is, with the 50 sampled images captioned, and with every image
+captioned:
+
+    .venv/bin/python spike/phase7a_image_caption_measure.py caption-all --graph brain
+    .venv/bin/python spike/phase7a_image_caption_measure.py crowd --graph brain
 """
 
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
@@ -775,6 +786,191 @@ def search_command(args: argparse.Namespace) -> None:
         print(f"  {key[:8]}  {ranks}")
 
 
+# -- crowding ----------------------------------------------------------------------------
+
+CROWD_CAPTIONER: Final[str] = "apple-b"
+"""The captioner the crowding test uses for every image."""
+FETCH_FAILURE_LIMIT: Final[int] = 5
+"""Consecutive fetch failures after which ``caption-all`` stops: Roam Desktop is likely down."""
+
+
+def sample_captions(directory: Path, captioner: str) -> dict[str, str]:
+    """The sampled images' captions by *captioner*, by 16-char key."""
+    return {
+        str(r["key"]): str(r["text"])
+        for r in read_jsonl(directory / "private.jsonl")
+        if r["kind"] == "caption" and r["captioner"] == captioner and r["text"]
+    }
+
+
+def all_captions(directory: Path) -> dict[str, str]:
+    """Every image's caption for the crowding test, by 16-char key: the sample's, then caption-all's."""
+    captions: Final[dict[str, str]] = sample_captions(directory, CROWD_CAPTIONER)
+    for record in read_jsonl(directory / "private-all.jsonl"):
+        if record["text"]:
+            captions[str(record["key"])] = str(record["text"])
+    return captions
+
+
+def caption_all_command(args: argparse.Namespace) -> None:
+    """Caption every raster image OCR has seen with Apple's model, skipping images already captioned."""
+    graph = resolve_graph(args.graph)
+    if window_state_for(graph.name) is not WindowState.OPEN:
+        sys.exit(f"Roam Desktop does not report {graph.name} open — refusing to make Roam open it")
+    directory: Final[Path] = work_dir(graph.name)
+    numbers_path: Final[Path] = directory / "numbers-all.jsonl"
+    private_path: Final[Path] = directory / "private-all.jsonl"
+    endpoint = api_endpoint_for(graph)
+    host_by_url: Final[dict[str, str]] = {}
+    for embed in raster_embeds(fetch_graph(endpoint)):
+        host_by_url.setdefault(embed.url, embed.host_uid)
+    cache = cached_pdf_texts(default_pdf_cache_path(graph.name))
+    targets: Final[list[str]] = sorted(
+        (
+            url
+            for url in host_by_url
+            if (entry := cache.get(url_key(url))) is not None and entry.status in (PdfStatus.OK, PdfStatus.NO_TEXT)
+        ),
+        key=url_key,
+    )
+    done: Final[set[str]] = set(sample_captions(directory, CROWD_CAPTIONER)) | {
+        str(r["key"]) for r in read_jsonl(numbers_path) if r["outcome"] != "fetch-failed"
+    }
+    pending: Final[list[str]] = [url for url in targets if url_key(url)[:16] not in done]
+    print(f"graph {graph.name}: {len(targets)} images OCR has seen; {len(pending)} to caption", flush=True)
+    source: Final[LocalApiGraphSource] = LocalApiGraphSource(api_endpoint=endpoint)
+    started_run: Final[float] = time.monotonic()
+    fetched_bytes: int = 0
+    failures: int = 0
+    with fm_server() as socket_path:
+        captioner: Final[Callable[[bytes, str], Caption]] = apple_captioner(socket_path, PROMPTS["b"])
+        for position, url in enumerate(pending, start=1):
+            key: str = url_key(url)[:16]
+            started: float = time.monotonic()
+            try:
+                asset = source.fetch_file(HttpUrl(url), timeout=FETCH_TIMEOUT_SECONDS)
+            except Exception as error:  # noqa: BLE001 — a spike records every failure kind
+                append_jsonl(numbers_path, {"key": key, "outcome": "fetch-failed", "error": str(error)[:200]})
+                failures += 1
+                if failures >= FETCH_FAILURE_LIMIT:
+                    sys.exit(f"{failures} fetches failed in a row — is Roam Desktop still running? Rerun to resume.")
+                continue
+            failures = 0
+            fetch_seconds: float = time.monotonic() - started
+            fetched_bytes += len(asset.contents)
+            result: Caption = captioner(asset.contents, asset.media_type or "image/jpeg")
+            append_jsonl(
+                numbers_path,
+                {
+                    "key": key,
+                    "outcome": result.outcome,
+                    "error": result.error,
+                    "bytes": len(asset.contents),
+                    "fetch_s": round(fetch_seconds, 3),
+                    "seconds": round(result.seconds, 3),
+                    "words": len((result.text or "").split()),
+                },
+            )
+            append_jsonl(private_path, {"key": key, "text": result.text})
+            if position % 50 == 0 or position == len(pending):
+                elapsed: float = time.monotonic() - started_run
+                print(
+                    f"  {position}/{len(pending)}  {fetched_bytes / 1e6:.0f} MB fetched,"
+                    f" {elapsed / 60:.1f} min, ~{elapsed / position * (len(pending) - position) / 60:.0f} min left",
+                    flush=True,
+                )
+    numbers: Final[list[dict[str, object]]] = read_jsonl(numbers_path)
+    print(f"outcomes: {dict(Counter(str(r['outcome']) for r in numbers))}")
+    for error, count in Counter(str(r["error"])[:120] for r in numbers if r.get("error")).most_common(5):
+        print(f"  error x{count}: {error}")
+
+
+def hit_identity(hit: object) -> tuple[object, ...]:
+    """What tells one search hit from another: its uid, kind, and attachment."""
+    return (hit.uid, hit.kind, hit.attachment_name, hit.attachment_page)  # type: ignore[attr-defined]
+
+
+def crowd_command(args: argparse.Namespace) -> None:
+    """Rank Joe's searches against the store as it is, with the sample captioned, and with every image captioned."""
+    graph = resolve_graph(args.graph)
+    if window_state_for(graph.name) is not WindowState.OPEN:
+        sys.exit(f"Roam Desktop does not report {graph.name} open — refusing to make Roam open it")
+    directory: Final[Path] = work_dir(graph.name)
+    answers: Final[dict[str, dict[str, str]]] = json.loads((WORK_ROOT / "answers.json").read_text(encoding="utf-8"))
+    images: Final[dict[str, dict[str, object]]] = {
+        str(r["key"]): r for r in read_jsonl(directory / "private.jsonl") if r["kind"] == "image"
+    }
+    image_queries: Final[list[tuple[str, str | None]]] = [
+        (text, str(images[field.split(":")[1]]["host_uid"]))
+        for field, text in answers["queries"].items()
+        if field.split(":")[0] == graph.name
+    ]
+    ordinary_path: Final[Path] = directory / "ordinary.txt"
+    ordinary_queries: Final[list[tuple[str, str | None]]] = (
+        [(line.strip(), None) for line in ordinary_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if ordinary_path.exists()
+        else []
+    )
+    cache: Final[dict[str, object]] = dict(cached_pdf_texts(default_pdf_cache_path(graph.name)))
+    full_key: Final[dict[str, str]] = {key[:16]: key for key in cache}
+    rows: Final[list[dict[str, object]]] = fetch_graph(api_endpoint_for(graph))
+    base: Final[Path] = default_db_path(graph.name)
+
+    variants: Final[dict[str, Path]] = {"as it is": directory / "crowd-baseline.db"}
+    shutil.copyfile(base, variants["as it is"])
+    variants["as it is"].chmod(0o600)
+    for name, captions in (
+        ("50 captioned", sample_captions(directory, CROWD_CAPTIONER)),
+        ("all captioned", all_captions(directory)),
+    ):
+        variants[name] = directory / f"crowd-{name.split()[0]}.db"
+        captioned_store(base, variants[name], rows, {full_key[k]: text for k, text in captions.items()}, cache)
+        print(f"{name}: {len(captions)} images carry a caption", flush=True)
+
+    results: Final[list[dict[str, object]]] = []
+    for kind, queries in (("image", image_queries), ("ordinary", ordinary_queries)):
+        for number, (query, host) in enumerate(queries):
+            baseline_ids: set[tuple[object, ...]] = set()
+            for name, path in variants.items():
+                hits = search_store(path, query, k=SEARCH_K)
+                ids = {hit_identity(h) for h in hits if not (h.kind is RecordKind.IMAGE or h.uid == host)}
+                if name == "as it is":
+                    baseline_ids = ids
+                results.append(
+                    {
+                        "query": f"{kind}-{number}",
+                        "kind": kind,
+                        "variant": name,
+                        "target_rank": next((n for n, h in enumerate(hits, 1) if h.uid == host), None)
+                        if host
+                        else None,
+                        "other_images": sum(1 for h in hits if h.kind is RecordKind.IMAGE and h.uid != host),
+                        "kept": len(ids & baseline_ids),
+                        "baseline_other": len(baseline_ids),
+                    }
+                )
+    descriptor: Final[int] = os.open(directory / "crowd.jsonl", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as out:
+        out.writelines(json.dumps(result) + "\n" for result in results)
+    for path in variants.values():
+        path.unlink(missing_ok=True)
+
+    for kind, count in (("image", len(image_queries)), ("ordinary", len(ordinary_queries))):
+        if not count:
+            continue
+        print(f"\n=== {graph.name}: {count} {kind} searches, top {SEARCH_K} ===")
+        for name in variants:
+            mine: list[dict[str, object]] = [r for r in results if r["kind"] == kind and r["variant"] == name]
+            others: float = statistics.fmean(int(str(r["other_images"])) for r in mine)
+            kept: int = sum(int(str(r["kept"])) for r in mine)
+            had: int = sum(int(str(r["baseline_other"])) for r in mine)
+            line: str = f"{name:14} other image hits per search {others:4.1f}   non-image results kept {kept}/{had}"
+            if kind == "image":
+                ranks: list[int] = [int(str(r["target_rank"])) for r in mine if r["target_rank"] is not None]
+                line += f"   found {len(ranks):2}/{len(mine)}  MRR {sum(1 / x for x in ranks) / len(mine):.2f}"
+            print(line)
+
+
 def main() -> None:
     """Dispatch to the subcommand."""
     parser: Final[argparse.ArgumentParser] = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
@@ -793,6 +989,12 @@ def main() -> None:
     search = commands.add_parser("search", help="rank Joe's queries with and without captions")
     search.add_argument("--graph", required=True)
     search.set_defaults(run=search_command)
+    caption_all = commands.add_parser("caption-all", help="caption every image with Apple's model")
+    caption_all.add_argument("--graph", required=True)
+    caption_all.set_defaults(run=caption_all_command)
+    crowd = commands.add_parser("crowd", help="the crowding test")
+    crowd.add_argument("--graph", required=True)
+    crowd.set_defaults(run=crowd_command)
     summary = commands.add_parser("summary", help="print the measurements")
     summary.add_argument("--graph", action="append", required=True)
     summary.set_defaults(run=summary_command)
